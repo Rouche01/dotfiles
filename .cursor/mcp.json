@@ -37,6 +37,15 @@
     },
     "flowstep": {
       "url": "https://api.flowstep.ai/mcp"
+    },
+    "tokenledger-ingest": {
+      "command": "npm",
+      "args": ["run", "mcp"],
+      "cwd": "/Users/richardemate/Projects/tokenledger",
+      "env": {
+        "TOKENLEDGER_INGEST_SECRET": "${env:TOKENLEDGER_INGEST_SECRET}",
+        "TOKENLEDGER_INGEST_URL": "http://127.0.0.1:3000"
+      }
     }
   }
 }

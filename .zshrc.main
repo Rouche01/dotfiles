@@ -54,6 +54,9 @@ export PATH="$PATH:/Users/richardemate/.lmstudio/bin"
 # ADB PATH
 export PATH="$HOME/Library/Android/sdk/platform-tools:$PATH"
 
+# Golang PATH
+export PATH="$PATH:/Users/richardemate/go/bin"
+
 ##### Local overrides & secrets (NOT in git) #####
 
 # This is where you keep machine-specific stuff, tokens, custom PATHs, etc.
