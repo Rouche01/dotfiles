@@ -2,3 +2,9 @@
 .env
 .secrets*
 aliases.local.zsh
+
+pi/auth.json
+pi/sessions/
+pi/trust.json
+**/.env.local
+**/node_modules/
