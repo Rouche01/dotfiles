@@ -13,12 +13,19 @@
       "type": "registry"
     }
   },
+  "agent_server_overrides": {
+    "pi-acp": {
+      "env": {
+	      "PI_ACP_ENABLE_EMBEDDED_CONTEXT": "true"
+      }
+    }
+  },
   "base_keymap": "Cursor",
   "ui_font_size": 16,
   "buffer_font_size": 15,
   "theme": {
     "mode": "system",
     "light": "One Light",
-    "dark": "One Dark",
-  },
+    "dark": "One Dark"
+  }
 }
