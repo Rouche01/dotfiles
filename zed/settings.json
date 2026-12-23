@@ -19,7 +19,8 @@
   "agent_server_overrides": {
     "pi-acp": {
       "env": {
-	      "PI_ACP_ENABLE_EMBEDDED_CONTEXT": "true"
+        "PI_ACP_ENABLE_EMBEDDED_CONTEXT": "true",
+        "NODE_EXTRA_CA_CERTS": "/Users/richardemate/.config/mcp/caddy-local-root-ca.pem"
       }
     }
   },

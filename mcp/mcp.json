@@ -47,9 +47,6 @@
         "MCP_SEED": "none"
       }
     },
-    "directus": {
-      "url": "https://directus.hsv/mcp"
-    },
     "fieldnotes": {
       "command": "npm",
       "args": [
