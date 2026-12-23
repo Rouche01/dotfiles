@@ -24,6 +24,13 @@
       }
     }
   },
+  "agent": {
+    "commit_message_model": {
+      "provider": "openrouter",
+      "model": "deepseek/deepseek-v4.1-flash-1214"
+    },
+    "commit_message_instructions": "Use Conventional Commits: <type>(<scope>): <description>."
+  },
   "base_keymap": "Cursor",
   "ui_font_size": 16,
   "buffer_font_size": 15,
@@ -31,5 +38,11 @@
     "mode": "system",
     "light": "One Light",
     "dark": "One Dark"
+  },
+  "project_panel": {
+    "dock": "right"
+  },
+  "git_panel": {
+    "dock": "right"
   }
 }
