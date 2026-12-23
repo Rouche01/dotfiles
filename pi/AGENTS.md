@@ -6,6 +6,13 @@
 - Run the repo's check/test command before saying you're done, and report the result.
 - Never commit secrets or real `.env` values.
 
+## Communication
+
+- Explain in plain language: say what it means and why it matters, then how it works.
+- Prefer plain words over jargon; if a term or acronym is needed, define it the first time.
+- Keep exact technical details: real file paths, symbol names, commands, and numbers stay as-is.
+- Don't trade precision for simplicity — explain the detail rather than dropping it.
+
 ## Review before commit
 
 - Never run `git commit` until the user has read the change.
