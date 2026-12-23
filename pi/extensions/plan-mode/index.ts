@@ -388,19 +388,22 @@ After completing a step, include a [DONE:n] tag in your response.`,
 			display: true,
 		};
 
-		const choice = await ctx.ui.select("Plan mode - what next?", [
-			"Execute the plan (track progress)",
-			"Save plan to file",
-			"Stay in plan mode",
-			"Refine the plan",
-		]);
+		// Saving keeps the plan open, so ask again until the user picks something else.
+		let choice: string | undefined;
+		while (true) {
+			choice = await ctx.ui.select("Plan mode - what next?", [
+				"Execute the plan (track progress)",
+				"Save plan to file",
+				"Stay in plan mode",
+				"Refine the plan",
+			]);
 
-		if (choice === "Save plan to file") {
+			if (choice !== "Save plan to file") break;
+
 			const path = await savePlan(ctx);
 			if (path) {
 				ctx.ui.notify(`Saved plan to ${path}`, "info");
 			}
-			return;
 		}
 
 		if (choice?.startsWith("Execute")) {
