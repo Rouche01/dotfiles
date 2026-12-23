@@ -104,6 +104,7 @@ export interface TodoItem {
 	step: number;
 	text: string;
 	completed: boolean;
+	id?: string;
 }
 
 export function cleanStepText(text: string): string {
@@ -201,12 +202,249 @@ export function slugify(text: string): string {
 		.slice(0, 60);
 }
 
-// Render todos as a markdown checklist for a saved plan file.
-export function planToMarkdown(todos: TodoItem[], title = "Plan"): string {
-	const lines = [`# ${title}`, ""];
-	for (const todo of todos) {
-		lines.push(`- [${todo.completed ? "x" : " "}] ${todo.step}. ${todo.text}`);
+export interface PlanDocument {
+	name: string;
+	overview?: string;
+	isProject: boolean;
+	body: string;
+	todos: TodoItem[];
+}
+
+interface ParsedTodo {
+	id?: string;
+	content?: string;
+	status?: string;
+}
+
+interface ParsedFrontmatter {
+	name?: string;
+	overview?: string;
+	isProject?: boolean;
+	todos: TodoItem[];
+}
+
+const COMPLETED_STATUSES = new Set(["completed", "complete", "done", "finished"]);
+
+function unquoteYaml(value: string): string {
+	const trimmed = value.trim();
+	if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+		try {
+			return JSON.parse(trimmed) as string;
+		} catch {
+			return trimmed.slice(1, -1);
+		}
 	}
+	if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+		return trimmed.slice(1, -1).replace(/''/g, "'");
+	}
+	return trimmed;
+}
+
+function yamlScalar(value: string): string {
+	const single = value.replace(/\s+/g, " ").trim();
+	if (/^[A-Za-z0-9][A-Za-z0-9 _.,()/'+-]*$/.test(single) && !single.includes(": ") && !single.includes(" #")) {
+		return single;
+	}
+	return JSON.stringify(single);
+}
+
+function assignTodoField(todo: ParsedTodo, text: string): void {
+	const match = text.match(/^([A-Za-z_][\w-]*):\s*(.*)$/);
+	if (!match) return;
+	const key = match[1].toLowerCase();
+	const value = unquoteYaml(match[2]);
+	if (key === "id") todo.id = value;
+	else if (key === "content") todo.content = value;
+	else if (key === "status") todo.status = value;
+}
+
+function parseFrontmatter(content: string): ParsedFrontmatter | undefined {
+	let name: string | undefined;
+	let overview: string | undefined;
+	let isProject: boolean | undefined;
+	const rawTodos: ParsedTodo[] = [];
+	let inTodos = false;
+	let current: ParsedTodo | undefined;
+
+	for (const rawLine of content.split("\n")) {
+		const line = rawLine.replace(/\s+$/, "");
+		if (!line.trim()) continue;
+		const indent = line.length - line.trimStart().length;
+		const body = line.trim();
+
+		if (indent === 0) {
+			inTodos = false;
+			current = undefined;
+			const match = body.match(/^([A-Za-z_][\w-]*):\s*(.*)$/);
+			if (!match) continue;
+			const key = match[1].toLowerCase();
+			const value = match[2];
+			if (key === "name") name = unquoteYaml(value);
+			else if (key === "overview") overview = unquoteYaml(value);
+			else if (key === "isproject") isProject = value.trim().toLowerCase() === "true";
+			else if (key === "todos") inTodos = true;
+			continue;
+		}
+
+		if (!inTodos) {
+			if (overview !== undefined) overview = `${overview} ${unquoteYaml(body)}`.trim();
+			continue;
+		}
+
+		if (body.startsWith("-")) {
+			current = {};
+			rawTodos.push(current);
+			const rest = body.replace(/^-\s*/, "");
+			if (rest) assignTodoField(current, rest);
+			continue;
+		}
+		if (current) assignTodoField(current, body);
+	}
+
+	const todos: TodoItem[] = [];
+	for (const raw of rawTodos) {
+		const text = (raw.content ?? "").trim();
+		if (!text) continue;
+		const step = todos.length + 1;
+		const status = (raw.status ?? "").trim().toLowerCase();
+		const id = (raw.id ?? "").trim() || slugify(text) || `step-${step}`;
+		todos.push({ step, text, completed: COMPLETED_STATUSES.has(status), id });
+	}
+
+	if (name === undefined && overview === undefined && isProject === undefined && todos.length === 0) {
+		return undefined;
+	}
+	return { name, overview, isProject, todos };
+}
+
+interface FoundFrontmatter extends ParsedFrontmatter {
+	fmStart: number;
+	bodyStart: number;
+}
+
+function findLastFrontmatter(message: string): FoundFrontmatter | undefined {
+	const lines = message.split("\n");
+	let best: FoundFrontmatter | undefined;
+	let i = 0;
+	while (i < lines.length) {
+		if (lines[i].trim() !== "---") {
+			i++;
+			continue;
+		}
+		let j = i + 1;
+		while (j < lines.length && lines[j].trim() !== "---") j++;
+		if (j >= lines.length) break;
+		const parsed = parseFrontmatter(lines.slice(i + 1, j).join("\n"));
+		if (!parsed) {
+			i++;
+			continue;
+		}
+		let fmStart = 0;
+		for (let k = 0; k < i; k++) fmStart += lines[k].length + 1;
+		let bodyStart = 0;
+		for (let k = 0; k <= j; k++) bodyStart += lines[k].length + 1;
+		best = { ...parsed, fmStart, bodyStart };
+		i = j + 1;
+	}
+	return best;
+}
+
+function findHeading(text: string): string | undefined {
+	let heading: string | undefined;
+	for (const match of text.matchAll(/^#\s+(.+?)\s*#*\s*$/gm)) {
+		heading = match[1].trim();
+	}
+	return heading;
+}
+
+function extractCheckboxTodos(message: string): TodoItem[] {
+	const items: TodoItem[] = [];
+	for (const match of message.matchAll(/^\s*[-*]\s+\[( |x|X)\]\s+(.+)$/gm)) {
+		const text = match[2].trim();
+		if (text.length <= 3) continue;
+		items.push({
+			step: items.length + 1,
+			text,
+			completed: match[1].toLowerCase() === "x",
+			id: slugify(text) || undefined,
+		});
+	}
+	return items;
+}
+
+function fallbackBody(message: string, name: string): string {
+	const planHeaders = [...message.matchAll(/\*{0,2}Plan:\*{0,2}\s*\n/gi)];
+	let section = message;
+	if (planHeaders.length > 0) {
+		section = message.slice(planHeaders[planHeaders.length - 1].index ?? 0);
+	} else {
+		const headingIndex = message.search(/^#\s+/m);
+		if (headingIndex >= 0) section = message.slice(headingIndex);
+	}
+	section = section.trim();
+	if (/^#\s+/.test(section)) return section;
+	return `# ${name}\n\n${section}`;
+}
+
+function stripTrailingFence(body: string, wrapped: boolean): string {
+	const trimmed = body.trim();
+	if (!wrapped) return trimmed;
+	const lines = trimmed.split("\n");
+	if (lines.length >= 2 && lines[lines.length - 1].trim() === "```") {
+		return lines.slice(0, -1).join("\n").trim();
+	}
+	return trimmed;
+}
+
+function normalizeBody(body: string, name: string): string {
+	const trimmed = body.trim();
+	if (!trimmed) return `# ${name}`;
+	const lines = trimmed.split("\n");
+	const firstContent = lines.findIndex((line) => line.trim() !== "");
+	if (firstContent >= 0 && /^#\s+/.test(lines[firstContent])) {
+		lines[firstContent] = `# ${name}`;
+		return lines.join("\n").trim();
+	}
+	return `# ${name}\n\n${trimmed}`;
+}
+
+/** Parse a plan message (frontmatter document or legacy `Plan:` list) into a document. */
+export function extractPlanDocument(message: string): PlanDocument | undefined {
+	const normalized = message.replace(/\r\n/g, "\n");
+	const found = findLastFrontmatter(normalized);
+
+	let todos = found?.todos ?? [];
+	let name = found?.name?.trim();
+	const overview = found?.overview?.trim();
+	const isProject = found?.isProject ?? false;
+	let body = found ? normalized.slice(found.bodyStart).trim() : "";
+
+	if (todos.length === 0) todos = extractTodoItems(normalized);
+	if (todos.length === 0) todos = extractCheckboxTodos(normalized);
+	if (todos.length === 0) return undefined;
+
+	if (!name) name = findHeading(body) ?? findHeading(normalized) ?? "Plan";
+	if (!body) body = fallbackBody(normalized, name);
+	const wrapped = found ? /^```/m.test(normalized.slice(0, found.fmStart)) : /^```/.test(normalized.trimStart());
+	body = stripTrailingFence(body, wrapped);
+
+	return { name, overview, isProject, body, todos };
+}
+
+/** Render a plan document with up-to-date todo statuses. */
+export function renderPlanDocument(doc: PlanDocument, todos: TodoItem[]): string {
+	const lines: string[] = ["---", `name: ${yamlScalar(doc.name)}`];
+	if (doc.overview) lines.push(`overview: ${yamlScalar(doc.overview)}`);
+	lines.push("todos:");
+	for (const todo of todos) {
+		const id = todo.id?.trim() || slugify(todo.text) || `step-${todo.step}`;
+		lines.push(`  - id: ${id}`);
+		lines.push(`    content: ${JSON.stringify(todo.text)}`);
+		lines.push(`    status: ${todo.completed ? "completed" : "pending"}`);
+	}
+	lines.push(`isProject: ${doc.isProject ? "true" : "false"}`);
+	lines.push("---", "");
+	lines.push(normalizeBody(doc.body, doc.name));
 	lines.push("");
 	return lines.join("\n");
 }

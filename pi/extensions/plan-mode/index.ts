@@ -25,11 +25,12 @@ import {
 import { Key } from "@earendil-works/pi-tui";
 import {
 	allStepsComplete,
-	extractTodoItems,
+	extractPlanDocument,
 	isSafeCommand,
 	markCompletedSteps,
-	planToMarkdown,
+	renderPlanDocument,
 	slugify,
+	type PlanDocument,
 	type TodoItem,
 } from "./utils.ts";
 
@@ -45,6 +46,7 @@ interface PlanModeState {
 	executing?: boolean;
 	toolsBeforePlanMode?: string[];
 	planFile?: string;
+	document?: PlanDocument;
 }
 
 // Type guard for assistant messages
@@ -71,6 +73,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	let todoItems: TodoItem[] = [];
 	let toolsBeforePlanMode: string[] | undefined;
 	let planFile: string | undefined;
+	let planDoc: PlanDocument | undefined;
 
 	pi.registerFlag("plan", {
 		description: "Start in plan mode (read-only exploration)",
@@ -141,6 +144,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			executing: executionMode,
 			toolsBeforePlanMode,
 			planFile,
+			document: planDoc,
 		});
 	}
 
@@ -148,6 +152,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	function planPath(ctx: ExtensionContext, name?: string): string {
 		const stem =
 			slugify(name ?? "") ||
+			slugify(planDoc?.name ?? "") ||
 			slugify(ctx.sessionManager.getSessionName() ?? "") ||
 			slugify(ctx.sessionManager.getSessionId()) ||
 			"plan";
@@ -156,7 +161,8 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 
 	/** Rewrite the saved plan file with the current todo progress. */
 	async function writePlanFile(path: string): Promise<void> {
-		const markdown = planToMarkdown(todoItems);
+		const document: PlanDocument = planDoc ?? { name: "Plan", isProject: false, body: "", todos: todoItems };
+		const markdown = renderPlanDocument(document, todoItems);
 		await withFileMutationQueue(path, async () => {
 			await mkdir(dirname(path), { recursive: true });
 			await writeFile(path, markdown, "utf8");
@@ -178,6 +184,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		executionMode = false;
 		todoItems = [];
 		planFile = undefined;
+		planDoc = undefined;
 
 		if (planModeEnabled) {
 			enablePlanModeTools();
@@ -283,14 +290,49 @@ Restrictions:
 Ask clarifying questions using the questionnaire tool.
 Use brave-search skill via bash for web research.
 
-Create a detailed numbered plan under a "Plan:" header:
+Create a detailed plan document. Output it directly (do not wrap it in a code fence) in exactly this shape:
 
-Plan:
-1. First step description
-2. Second step description
-...
+---
+name: <Short descriptive title in Title Case>
+overview: <One or two sentences describing the overall change>
+todos:
+  - id: <kebab-case-id>
+    content: "<single concrete step>"
+    status: pending
+  - id: <kebab-case-id>
+    content: "<single concrete step>"
+    status: pending
+isProject: false
+---
 
-Do NOT attempt to make changes - just describe what you would do.`,
+# <Same title as name>
+
+## Goal
+
+<What we are changing and why.>
+
+## Approach
+
+<Key files, modules, architecture, and decisions. Use subsections, lists, code blocks, or mermaid diagrams where useful.>
+
+## Phases
+
+### Phase 1: <name>
+- <concrete change>
+
+### Phase 2: <name>
+- <concrete change>
+
+## Guardrails
+
+- <edge cases, constraints, and things not to break>
+
+Rules:
+- todos must list the concrete, ordered, independently verifiable steps used to track execution (2-8 items).
+- Keep each content on one line, wrapped in double quotes.
+- status must be pending or completed.
+- The title in name and the "#" heading must match.
+- Do NOT attempt to make changes - just describe what you would do.`,
 					display: false,
 				},
 			};
@@ -360,6 +402,7 @@ After completing a step, include a [DONE:n] tag in your response.`,
 				executionMode = false;
 				todoItems = [];
 				planFile = undefined;
+				planDoc = undefined;
 				updateStatus(ctx);
 				persistState(); // Save cleared state so resume doesn't restore old execution mode
 			}
@@ -368,12 +411,13 @@ After completing a step, include a [DONE:n] tag in your response.`,
 
 		if (!planModeEnabled || !ctx.hasUI) return;
 
-		// Extract todos from last assistant message
+		// Extract the plan document (frontmatter + body) from the last assistant message.
 		const lastAssistant = [...event.messages].reverse().find(isAssistantMessage);
 		if (lastAssistant) {
-			const extracted = extractTodoItems(getTextContent(lastAssistant));
-			if (extracted.length > 0) {
-				todoItems = extracted;
+			const document = extractPlanDocument(getTextContent(lastAssistant));
+			if (document) {
+				planDoc = document;
+				todoItems = document.todos;
 			}
 		}
 
@@ -457,6 +501,7 @@ After completing a step, include a [DONE:n] tag in your response.`;
 			executionMode = planModeEntry.data.executing ?? executionMode;
 			toolsBeforePlanMode = planModeEntry.data.toolsBeforePlanMode ?? toolsBeforePlanMode;
 			planFile = planModeEntry.data.planFile ?? planFile;
+			planDoc = planModeEntry.data.document ?? planDoc;
 		}
 
 		// On resume: re-scan messages to rebuild completion state

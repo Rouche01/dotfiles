@@ -6,30 +6,57 @@ Read-only exploration mode for safe code analysis.
 
 - **Built-in write tools disabled**: Disables edit/write while preserving other active tools
 - **Bash allowlist**: Only read-only bash commands are allowed
-- **Plan extraction**: Extracts numbered steps from `Plan:` sections
+- **Plan extraction**: Parses plan documents (frontmatter + markdown body) and legacy numbered `Plan:` lists
 - **Progress tracking**: Widget shows completion status during execution
 - **[DONE:n] markers**: Explicit step completion tracking
 - **Session persistence**: State survives session resume
-- **Plan files**: Save the plan as a markdown checklist in `.pi/plans/` and keep it in sync
+- **Plan files**: Save the full plan document in `.pi/plans/` and keep todo statuses in sync
 
 ## Commands
 
 - `/plan` - Toggle plan mode
 - `/todos` - Show current plan progress
-- `/plan-save [name]` - Save the current plan to `.pi/plans/<name>.md` (defaults to the session name or id)
+- `/plan-save [name]` - Save the current plan to `.pi/plans/<name>.md` (defaults to the plan title, then session name or id)
 - `Ctrl+Alt+P` - Toggle plan mode (shortcut)
 
 ## Usage
 
 1. Enable plan mode with `/plan` or `--plan` flag
 2. Ask the agent to analyze code and create a plan
-3. The agent should output a numbered plan under a `Plan:` header:
+3. The agent should output a plan document with YAML frontmatter and a markdown body:
 
-```
-Plan:
-1. First step description
-2. Second step description
-3. Third step description
+```markdown
+---
+name: Short Descriptive Title
+overview: One or two sentences describing the overall change.
+todos:
+  - id: first-step
+    content: "First step description"
+    status: pending
+  - id: second-step
+    content: "Second step description"
+    status: pending
+isProject: false
+---
+
+# Short Descriptive Title
+
+## Goal
+
+...
+
+## Approach
+
+...
+
+## Phases
+
+### Phase 1: ...
+- ...
+
+## Guardrails
+
+- ...
 ```
 
 4. Choose "Execute the plan" (or "Save plan to file") when prompted
@@ -38,20 +65,14 @@ Plan:
 
 ### Saved plan files
 
-Choosing **Save plan to file** (or running `/plan-save <name>`) writes a
-markdown checklist to `.pi/plans/<name>.md` in the current project:
+Choosing **Save plan to file** (or running `/plan-save <name>`) writes the
+full plan document to `.pi/plans/<slug>.md` in the current project, where
+`<slug>` comes from the plan's `name` (falling back to the session name or id).
 
-```markdown
-# Plan
-
-- [ ] 1. First step description
-- [ ] 2. Second step description
-```
-
-While executing, each completed step is rewritten as `- [x]`, so the file
-tracks progress and survives the session. The file is updated through
-the shared file-mutation queue, so it will not race with the built-in
-`edit`/`write` tools.
+While executing, todo `status` values are rewritten from `pending` to
+`completed` so the file tracks progress and survives the session. The file is
+updated through the shared file-mutation queue, so it will not race with the
+built-in `edit`/`write` tools.
 
 ## How It Works
 
