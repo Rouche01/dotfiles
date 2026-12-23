@@ -14,9 +14,24 @@
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
+import {
+	CONFIG_DIR_NAME,
+	withFileMutationQueue,
+	type ExtensionAPI,
+	type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { Key } from "@earendil-works/pi-tui";
-import { allStepsComplete, extractTodoItems, isSafeCommand, markCompletedSteps, type TodoItem } from "./utils.ts";
+import {
+	allStepsComplete,
+	extractTodoItems,
+	isSafeCommand,
+	markCompletedSteps,
+	planToMarkdown,
+	slugify,
+	type TodoItem,
+} from "./utils.ts";
 
 // Tools
 const PLAN_MODE_TOOLS = ["read", "bash", "grep", "find", "ls", "questionnaire"];
@@ -29,6 +44,7 @@ interface PlanModeState {
 	todos?: TodoItem[];
 	executing?: boolean;
 	toolsBeforePlanMode?: string[];
+	planFile?: string;
 }
 
 // Type guard for assistant messages
@@ -54,6 +70,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	let executionMode = false;
 	let todoItems: TodoItem[] = [];
 	let toolsBeforePlanMode: string[] | undefined;
+	let planFile: string | undefined;
 
 	pi.registerFlag("plan", {
 		description: "Start in plan mode (read-only exploration)",
@@ -123,13 +140,44 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			todos: todoItems,
 			executing: executionMode,
 			toolsBeforePlanMode,
+			planFile,
 		});
+	}
+
+	/** Absolute path of the plan file for this session, or for an explicit name. */
+	function planPath(ctx: ExtensionContext, name?: string): string {
+		const stem =
+			slugify(name ?? "") ||
+			slugify(ctx.sessionManager.getSessionName() ?? "") ||
+			slugify(ctx.sessionManager.getSessionId()) ||
+			"plan";
+		return resolve(ctx.cwd, CONFIG_DIR_NAME, "plans", `${stem}.md`);
+	}
+
+	/** Rewrite the saved plan file with the current todo progress. */
+	async function writePlanFile(path: string): Promise<void> {
+		const markdown = planToMarkdown(todoItems);
+		await withFileMutationQueue(path, async () => {
+			await mkdir(dirname(path), { recursive: true });
+			await writeFile(path, markdown, "utf8");
+		});
+	}
+
+	/** Save the current plan to a markdown checklist. Returns the path, or undefined when there is no plan. */
+	async function savePlan(ctx: ExtensionContext, name?: string): Promise<string | undefined> {
+		if (todoItems.length === 0) return undefined;
+		const path = name ? planPath(ctx, name) : (planFile ?? planPath(ctx));
+		await writePlanFile(path);
+		planFile = path;
+		persistState();
+		return path;
 	}
 
 	function togglePlanMode(ctx: ExtensionContext): void {
 		planModeEnabled = !planModeEnabled;
 		executionMode = false;
 		todoItems = [];
+		planFile = undefined;
 
 		if (planModeEnabled) {
 			enablePlanModeTools();
@@ -155,7 +203,20 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				return;
 			}
 			const list = todoItems.map((item, i) => `${i + 1}. ${item.completed ? "✓" : "○"} ${item.text}`).join("\n");
-			ctx.ui.notify(`Plan Progress:\n${list}`, "info");
+			const saved = planFile ? `\n\nSaved to: ${planFile}` : "";
+			ctx.ui.notify(`Plan Progress:\n${list}${saved}`, "info");
+		},
+	});
+
+	pi.registerCommand("plan-save", {
+		description: "Save the current plan todos to a markdown file",
+		handler: async (args, ctx) => {
+			const path = await savePlan(ctx, args.trim() || undefined);
+			if (!path) {
+				ctx.ui.notify("No plan to save. Create one first with /plan.", "warning");
+				return;
+			}
+			ctx.ui.notify(`Saved plan to ${path}`, "info");
 		},
 	});
 
@@ -263,6 +324,13 @@ After completing a step, include a [DONE:n] tag in your response.`,
 		// Always refresh: cheap, keeps the widget consistent even when nothing matched.
 		updateStatus(ctx);
 		persistState();
+		if (planFile) {
+			try {
+				await writePlanFile(planFile);
+			} catch (error) {
+				ctx.ui.notify(`Failed to update plan file: ${(error as Error).message}`, "error");
+			}
+		}
 	});
 
 	// Handle plan completion and plan mode UI
@@ -275,6 +343,13 @@ After completing a step, include a [DONE:n] tag in your response.`,
 				for (const t of todoItems) t.completed = true;
 			}
 			if (todoItems.every((t) => t.completed)) {
+				if (planFile) {
+					try {
+						await writePlanFile(planFile);
+					} catch (error) {
+						ctx.ui.notify(`Failed to update plan file: ${(error as Error).message}`, "error");
+					}
+				}
 				const completedList = todoItems.map((t) => `~~${t.text}~~`).join("\n");
 				pi.sendMessage(
 					{ customType: "plan-complete", content: `**Plan Complete!** ✓\n\n${completedList}`, display: true },
@@ -284,6 +359,7 @@ After completing a step, include a [DONE:n] tag in your response.`,
 				);
 				executionMode = false;
 				todoItems = [];
+				planFile = undefined;
 				updateStatus(ctx);
 				persistState(); // Save cleared state so resume doesn't restore old execution mode
 			}
@@ -314,9 +390,18 @@ After completing a step, include a [DONE:n] tag in your response.`,
 
 		const choice = await ctx.ui.select("Plan mode - what next?", [
 			"Execute the plan (track progress)",
+			"Save plan to file",
 			"Stay in plan mode",
 			"Refine the plan",
 		]);
+
+		if (choice === "Save plan to file") {
+			const path = await savePlan(ctx);
+			if (path) {
+				ctx.ui.notify(`Saved plan to ${path}`, "info");
+			}
+			return;
+		}
 
 		if (choice?.startsWith("Execute")) {
 			const firstTodoItem = todoItems[0];
@@ -368,6 +453,7 @@ After completing a step, include a [DONE:n] tag in your response.`;
 			todoItems = planModeEntry.data.todos ?? todoItems;
 			executionMode = planModeEntry.data.executing ?? executionMode;
 			toolsBeforePlanMode = planModeEntry.data.toolsBeforePlanMode ?? toolsBeforePlanMode;
+			planFile = planModeEntry.data.planFile ?? planFile;
 		}
 
 		// On resume: re-scan messages to rebuild completion state

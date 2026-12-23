@@ -192,3 +192,23 @@ export function allStepsComplete(message: string): boolean {
 		/\b(?:the\s+)?plan\s+(?:is\s+)?(?:complete|completed|done)\b/i.test(message)
 	);
 }
+
+// Turn a human-provided name into a safe file stem.
+export function slugify(text: string): string {
+	return text
+		.toLowerCase()
+		.trim()
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-+|-+$/g, "")
+		.slice(0, 60);
+}
+
+// Render todos as a markdown checklist for a saved plan file.
+export function planToMarkdown(todos: TodoItem[], title = "Plan"): string {
+	const lines = [`# ${title}`, ""];
+	for (const todo of todos) {
+		lines.push(`- [${todo.completed ? "x" : " "}] ${todo.step}. ${todo.text}`);
+	}
+	lines.push("");
+	return lines.join("\n");
+}

@@ -10,11 +10,13 @@ Read-only exploration mode for safe code analysis.
 - **Progress tracking**: Widget shows completion status during execution
 - **[DONE:n] markers**: Explicit step completion tracking
 - **Session persistence**: State survives session resume
+- **Plan files**: Save the plan as a markdown checklist in `.pi/plans/` and keep it in sync
 
 ## Commands
 
 - `/plan` - Toggle plan mode
 - `/todos` - Show current plan progress
+- `/plan-save [name]` - Save the current plan to `.pi/plans/<name>.md` (defaults to the session name or id)
 - `Ctrl+Alt+P` - Toggle plan mode (shortcut)
 
 ## Usage
@@ -30,9 +32,26 @@ Plan:
 3. Third step description
 ```
 
-4. Choose "Execute the plan" when prompted
+4. Choose "Execute the plan" (or "Save plan to file") when prompted
 5. During execution, the agent marks steps complete with `[DONE:n]` tags
 6. Progress widget shows completion status
+
+### Saved plan files
+
+Choosing **Save plan to file** (or running `/plan-save <name>`) writes a
+markdown checklist to `.pi/plans/<name>.md` in the current project:
+
+```markdown
+# Plan
+
+- [ ] 1. First step description
+- [ ] 2. Second step description
+```
+
+While executing, each completed step is rewritten as `- [x]`, so the file
+tracks progress and survives the session. The file is updated through
+the shared file-mutation queue, so it will not race with the built-in
+`edit`/`write` tools.
 
 ## How It Works
 
