@@ -290,24 +290,15 @@ Restrictions:
 Ask clarifying questions using the questionnaire tool.
 Use brave-search skill via bash for web research.
 
-Create a detailed plan document. Output it directly (do not wrap it in a code fence). It must start with this exact top section:
+Create a detailed plan document. Output it directly (do not wrap it in a code fence). Start with the title as the first line, with no YAML frontmatter or metadata above it:
 
----
-name: <Short descriptive title in Title Case>
-overview: <One or two sentences describing the overall change, on one line>
-isProject: false
----
-
-# <Same title as name>
-
-## Todos
-
-- [ ] <concrete, ordered step used to track execution>
-- [ ] <concrete, ordered step used to track execution>
+# <Short descriptive title in Title Case>
 
 Explore the relevant code first so the plan is grounded in reality - cite the specific files, modules, functions, data shapes, and call sites involved, and do not guess at paths or behavior.
 
-Then write the body as a reasoned explanation of this feature. Include the key details that make the plan actionable and the reasoning behind it:
+Open the body with a "## Goal" section (or "## Overview") that summarizes in one or two sentences what we are changing and why.
+
+Then continue with a reasoned explanation of this feature. Include the key details that make the plan actionable and the reasoning behind it:
 - What exists today: the concrete files and symbols involved and how they interact.
 - The proposed change and why: the approach you chose, alternatives considered and why they lose, assumptions, and open questions.
 - Fit and constraints: existing patterns to follow, invariants to preserve, and effects on other parts of the system.
@@ -315,10 +306,17 @@ Then write the body as a reasoned explanation of this feature. Include the key d
 
 Subheadings are optional - add them only where they help organize genuinely distinct parts of this plan; a short plan may need none. Do not pad the document, restate the Todos list, or add generic boilerplate. Use lists, tables, code blocks, or mermaid diagrams only where they add clarity.
 
+End the document with the Todos checklist as its last section:
+
+## Todos
+
+- [ ] <concrete, ordered step used to track execution>
+- [ ] <concrete, ordered step used to track execution>
+
 Rules:
-- The frontmatter must contain only flat key: value lines (name, overview, isProject); never nest lists or other values in it.
-- The Todos checklist must list the concrete, ordered, independently verifiable steps used to track execution (2-8 items), each as a "- [ ]" checkbox on one line.
-- The title in name and the "#" heading must match.
+- Do not add YAML frontmatter or any metadata block above the title.
+- The Todos checklist must be the last section of the document and list the concrete, ordered, independently verifiable steps used to track execution (2-8 items), each as a "- [ ]" checkbox on one line.
+- The title is the document's "#" heading; keep it specific to this feature.
 - Do NOT attempt to make changes - just describe what you would do.`,
 					display: false,
 				},

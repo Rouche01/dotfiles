@@ -23,47 +23,30 @@ Read-only exploration mode for safe code analysis.
 
 1. Enable plan mode with `/plan` or `--plan` flag
 2. Ask the agent to analyze code and create a plan
-3. The agent should output a plan document with flat YAML frontmatter and a markdown body:
+3. The agent should output a plain markdown plan document (no frontmatter):
 
 ```markdown
----
-name: Short Descriptive Title
-overview: One or two sentences describing the overall change.
-isProject: false
----
-
 # Short Descriptive Title
+
+## Goal
+
+One or two sentences describing the overall change.
+
+... reasoned explanation of the change, with optional subheadings ...
 
 ## Todos
 
 - [ ] First step description
 - [ ] Second step description
-
-## Goal
-
-...
-
-## Approach
-
-...
-
-## Phases
-
-### Phase 1: ...
-- ...
-
-## Guardrails
-
-- ...
 ```
 
-The frontmatter is intentionally flat (single-line `key: value` pairs): Zed's
-markdown preview renders flat frontmatter as a metadata table, but falls back
-to a raw code block if it contains nested values. Todos live in the body as a
-task list, which shows up as checkboxes. After `## Todos`, the body is a
-reasoned explanation of the feature grounded in the code — what exists today,
-the proposed change and why, constraints, and risks. Subheadings are optional
-and chosen per feature.
+The document is plain markdown so Zed's preview renders it cleanly with no
+metadata table at the top: the title is the `#` heading, the body opens with a
+`Goal` (or `Overview`) section, and the rest is a reasoned explanation of the
+feature grounded in the code — what exists today, the proposed change and why,
+constraints, and risks. Subheadings are optional and chosen per feature. Todos
+live in the body as a task list, which shows up as checkboxes, and are always
+the last section of the document.
 
 4. Choose "Execute the plan" (or "Save plan to file") when prompted
 5. During execution, the agent marks steps complete with `[DONE:n]` tags
@@ -73,7 +56,7 @@ and chosen per feature.
 
 Choosing **Save plan to file** (or running `/plan-save <name>`) writes the
 full plan document to `.pi/plans/<slug>.md` in the current project, where
-`<slug>` comes from the plan's `name` (falling back to the session name or id).
+`<slug>` comes from the plan's `#` title (falling back to the session name or id).
 
 While executing, todo checkboxes are rewritten from `- [ ]` to `- [x]` so the
 file tracks progress and survives the session. The file is updated through

@@ -240,14 +240,6 @@ function unquoteYaml(value: string): string {
 	return trimmed;
 }
 
-function yamlScalar(value: string): string {
-	const single = value.replace(/\s+/g, " ").trim();
-	if (/^[A-Za-z0-9][A-Za-z0-9 _.,()/'+-]*$/.test(single) && !single.includes(": ") && !single.includes(" #")) {
-		return single;
-	}
-	return JSON.stringify(single);
-}
-
 function assignTodoField(todo: ParsedTodo, text: string): void {
 	const match = text.match(/^([A-Za-z_][\w-]*):\s*(.*)$/);
 	if (!match) return;
@@ -349,6 +341,14 @@ function findLastFrontmatter(message: string): FoundFrontmatter | undefined {
 	return best;
 }
 
+function findHeadingStart(text: string): number {
+	let start = -1;
+	for (const match of text.matchAll(/^#\s+/gm)) {
+		start = match.index ?? -1;
+	}
+	return start;
+}
+
 function findHeading(text: string): string | undefined {
 	let heading: string | undefined;
 	for (const match of text.matchAll(/^#\s+(.+?)\s*#*\s*$/gm)) {
@@ -419,10 +419,10 @@ function extractTodosSection(text: string): TodoItem[] {
 	return items;
 }
 
-// Build the markdown body: an H1 title, a `## Todos` checklist (kept in sync
-// with `todos`), and the rest of the plan prose. Any existing Todos section
-// in the body is replaced so statuses stay in one place.
-function buildPlanBody(body: string, name: string, todos: TodoItem[]): string {
+// Build the markdown body: an H1 title, the plan prose, then a `## Todos`
+// checklist (kept in sync with `todos`) as the last section. Any existing Todos
+// section in the body is replaced so statuses stay in one place.
+function buildPlanBody(body: string, name: string, todos: TodoItem[], overview?: string): string {
 	const trimmed = body.trim();
 	const lines = trimmed ? trimmed.split("\n") : [];
 	const firstContent = lines.findIndex((line) => line.trim() !== "");
@@ -439,10 +439,17 @@ function buildPlanBody(body: string, name: string, todos: TodoItem[]): string {
 		if (!skippingTodos) filtered.push(line);
 	}
 
-	const restText = filtered.join("\n").trim();
+	let restText = filtered.join("\n").trim();
+	// Legacy frontmatter overview: keep it as the first section if the body has
+	// no Goal/Overview section already.
+	if (overview && !/^##\s+(Goal|Overview)\s*$/im.test(restText)) {
+		restText = `## Overview\n\n${overview}${restText ? `\n\n${restText}` : ""}`;
+	}
+
 	const todoLines = todos.map((todo) => `- [${todo.completed ? "x" : " "}] ${todo.text}`);
-	const out = [`# ${name}`, "", "## Todos", "", ...todoLines];
+	const out = [`# ${name}`];
 	if (restText) out.push("", restText);
+	out.push("", "## Todos", "", ...todoLines);
 	return out.join("\n");
 }
 
@@ -456,8 +463,13 @@ export function extractPlanDocument(message: string): PlanDocument | undefined {
 	const overview = found?.overview?.trim();
 	const isProject = found?.isProject ?? false;
 	let body = found ? normalized.slice(found.bodyStart).trim() : "";
+	if (!found) {
+		// No frontmatter: the document starts at the last H1, after any preamble.
+		const headingStart = findHeadingStart(normalized);
+		if (headingStart >= 0) body = normalized.slice(headingStart).trim();
+	}
 
-	if (todos.length === 0) todos = extractTodosSection(body);
+	if (todos.length === 0 && body) todos = extractTodosSection(body);
 	if (todos.length === 0) todos = extractTodoItems(normalized);
 	if (todos.length === 0) todos = extractCheckboxTodos(normalized);
 	if (todos.length === 0) return undefined;
@@ -470,16 +482,7 @@ export function extractPlanDocument(message: string): PlanDocument | undefined {
 	return { name, overview, isProject, body, todos };
 }
 
-/** Render a plan document with up-to-date todo statuses. */
+/** Render a plan document as plain markdown with up-to-date todo statuses. */
 export function renderPlanDocument(doc: PlanDocument, todos: TodoItem[]): string {
-	// Keep the frontmatter flat (single-line key: value pairs): Zed's markdown
-	// preview renders flat frontmatter as a metadata table, but falls back to a
-	// raw code block when it contains nested values such as a todos list.
-	const lines: string[] = ["---", `name: ${yamlScalar(doc.name)}`];
-	if (doc.overview) lines.push(`overview: ${yamlScalar(doc.overview)}`);
-	lines.push(`isProject: ${doc.isProject ? "true" : "false"}`);
-	lines.push("---", "");
-	lines.push(buildPlanBody(doc.body, doc.name, todos));
-	lines.push("");
-	return lines.join("\n");
+	return `${buildPlanBody(doc.body, doc.name, todos, doc.overview)}\n`;
 }
