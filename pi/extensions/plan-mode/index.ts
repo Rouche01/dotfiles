@@ -290,47 +290,34 @@ Restrictions:
 Ask clarifying questions using the questionnaire tool.
 Use brave-search skill via bash for web research.
 
-Create a detailed plan document. Output it directly (do not wrap it in a code fence) in exactly this shape:
+Create a detailed plan document. Output it directly (do not wrap it in a code fence). It must start with this exact top section:
 
 ---
 name: <Short descriptive title in Title Case>
-overview: <One or two sentences describing the overall change>
-todos:
-  - id: <kebab-case-id>
-    content: "<single concrete step>"
-    status: pending
-  - id: <kebab-case-id>
-    content: "<single concrete step>"
-    status: pending
+overview: <One or two sentences describing the overall change, on one line>
 isProject: false
 ---
 
 # <Same title as name>
 
-## Goal
+## Todos
 
-<What we are changing and why.>
+- [ ] <concrete, ordered step used to track execution>
+- [ ] <concrete, ordered step used to track execution>
 
-## Approach
+Explore the relevant code first so the plan is grounded in reality - cite the specific files, modules, functions, data shapes, and call sites involved, and do not guess at paths or behavior.
 
-<Key files, modules, architecture, and decisions. Use subsections, lists, code blocks, or mermaid diagrams where useful.>
+Then write the body as a reasoned explanation of this feature. Include the key details that make the plan actionable and the reasoning behind it:
+- What exists today: the concrete files and symbols involved and how they interact.
+- The proposed change and why: the approach you chose, alternatives considered and why they lose, assumptions, and open questions.
+- Fit and constraints: existing patterns to follow, invariants to preserve, and effects on other parts of the system.
+- Risks and edge cases: what could break and how the plan handles it.
 
-## Phases
-
-### Phase 1: <name>
-- <concrete change>
-
-### Phase 2: <name>
-- <concrete change>
-
-## Guardrails
-
-- <edge cases, constraints, and things not to break>
+Subheadings are optional - add them only where they help organize genuinely distinct parts of this plan; a short plan may need none. Do not pad the document, restate the Todos list, or add generic boilerplate. Use lists, tables, code blocks, or mermaid diagrams only where they add clarity.
 
 Rules:
-- todos must list the concrete, ordered, independently verifiable steps used to track execution (2-8 items).
-- Keep each content on one line, wrapped in double quotes.
-- status must be pending or completed.
+- The frontmatter must contain only flat key: value lines (name, overview, isProject); never nest lists or other values in it.
+- The Todos checklist must list the concrete, ordered, independently verifiable steps used to track execution (2-8 items), each as a "- [ ]" checkbox on one line.
 - The title in name and the "#" heading must match.
 - Do NOT attempt to make changes - just describe what you would do.`,
 					display: false,

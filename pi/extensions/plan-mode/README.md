@@ -23,23 +23,21 @@ Read-only exploration mode for safe code analysis.
 
 1. Enable plan mode with `/plan` or `--plan` flag
 2. Ask the agent to analyze code and create a plan
-3. The agent should output a plan document with YAML frontmatter and a markdown body:
+3. The agent should output a plan document with flat YAML frontmatter and a markdown body:
 
 ```markdown
 ---
 name: Short Descriptive Title
 overview: One or two sentences describing the overall change.
-todos:
-  - id: first-step
-    content: "First step description"
-    status: pending
-  - id: second-step
-    content: "Second step description"
-    status: pending
 isProject: false
 ---
 
 # Short Descriptive Title
+
+## Todos
+
+- [ ] First step description
+- [ ] Second step description
 
 ## Goal
 
@@ -59,6 +57,14 @@ isProject: false
 - ...
 ```
 
+The frontmatter is intentionally flat (single-line `key: value` pairs): Zed's
+markdown preview renders flat frontmatter as a metadata table, but falls back
+to a raw code block if it contains nested values. Todos live in the body as a
+task list, which shows up as checkboxes. After `## Todos`, the body is a
+reasoned explanation of the feature grounded in the code — what exists today,
+the proposed change and why, constraints, and risks. Subheadings are optional
+and chosen per feature.
+
 4. Choose "Execute the plan" (or "Save plan to file") when prompted
 5. During execution, the agent marks steps complete with `[DONE:n]` tags
 6. Progress widget shows completion status
@@ -69,10 +75,10 @@ Choosing **Save plan to file** (or running `/plan-save <name>`) writes the
 full plan document to `.pi/plans/<slug>.md` in the current project, where
 `<slug>` comes from the plan's `name` (falling back to the session name or id).
 
-While executing, todo `status` values are rewritten from `pending` to
-`completed` so the file tracks progress and survives the session. The file is
-updated through the shared file-mutation queue, so it will not race with the
-built-in `edit`/`write` tools.
+While executing, todo checkboxes are rewritten from `- [ ]` to `- [x]` so the
+file tracks progress and survives the session. The file is updated through
+the shared file-mutation queue, so it will not race with the built-in
+`edit`/`write` tools.
 
 ## How It Works
 

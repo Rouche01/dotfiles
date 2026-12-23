@@ -396,16 +396,54 @@ function stripTrailingFence(body: string, wrapped: boolean): string {
 	return trimmed;
 }
 
-function normalizeBody(body: string, name: string): string {
-	const trimmed = body.trim();
-	if (!trimmed) return `# ${name}`;
-	const lines = trimmed.split("\n");
-	const firstContent = lines.findIndex((line) => line.trim() !== "");
-	if (firstContent >= 0 && /^#\s+/.test(lines[firstContent])) {
-		lines[firstContent] = `# ${name}`;
-		return lines.join("\n").trim();
+function extractTodosSection(text: string): TodoItem[] {
+	const lines = text.split("\n");
+	const headingIndex = lines.findIndex((line) => /^##\s+Todos\s*$/i.test(line));
+	if (headingIndex < 0) return [];
+
+	const items: TodoItem[] = [];
+	for (let i = headingIndex + 1; i < lines.length; i++) {
+		const line = lines[i];
+		if (/^#{1,2}\s+/.test(line)) break;
+		const match = line.match(/^\s*[-*]\s+\[( |x|X)\]\s+(.+)$/);
+		if (!match) continue;
+		const text = match[2].trim();
+		if (text.length <= 3) continue;
+		items.push({
+			step: items.length + 1,
+			text,
+			completed: match[1].toLowerCase() === "x",
+			id: slugify(text) || undefined,
+		});
 	}
-	return `# ${name}\n\n${trimmed}`;
+	return items;
+}
+
+// Build the markdown body: an H1 title, a `## Todos` checklist (kept in sync
+// with `todos`), and the rest of the plan prose. Any existing Todos section
+// in the body is replaced so statuses stay in one place.
+function buildPlanBody(body: string, name: string, todos: TodoItem[]): string {
+	const trimmed = body.trim();
+	const lines = trimmed ? trimmed.split("\n") : [];
+	const firstContent = lines.findIndex((line) => line.trim() !== "");
+	const rest = firstContent >= 0 && /^#\s+/.test(lines[firstContent]) ? lines.slice(firstContent + 1) : lines;
+
+	const filtered: string[] = [];
+	let skippingTodos = false;
+	for (const line of rest) {
+		if (/^##\s+Todos\s*$/i.test(line)) {
+			skippingTodos = true;
+			continue;
+		}
+		if (skippingTodos && /^#{1,2}\s+/.test(line)) skippingTodos = false;
+		if (!skippingTodos) filtered.push(line);
+	}
+
+	const restText = filtered.join("\n").trim();
+	const todoLines = todos.map((todo) => `- [${todo.completed ? "x" : " "}] ${todo.text}`);
+	const out = [`# ${name}`, "", "## Todos", "", ...todoLines];
+	if (restText) out.push("", restText);
+	return out.join("\n");
 }
 
 /** Parse a plan message (frontmatter document or legacy `Plan:` list) into a document. */
@@ -419,6 +457,7 @@ export function extractPlanDocument(message: string): PlanDocument | undefined {
 	const isProject = found?.isProject ?? false;
 	let body = found ? normalized.slice(found.bodyStart).trim() : "";
 
+	if (todos.length === 0) todos = extractTodosSection(body);
 	if (todos.length === 0) todos = extractTodoItems(normalized);
 	if (todos.length === 0) todos = extractCheckboxTodos(normalized);
 	if (todos.length === 0) return undefined;
@@ -433,18 +472,14 @@ export function extractPlanDocument(message: string): PlanDocument | undefined {
 
 /** Render a plan document with up-to-date todo statuses. */
 export function renderPlanDocument(doc: PlanDocument, todos: TodoItem[]): string {
+	// Keep the frontmatter flat (single-line key: value pairs): Zed's markdown
+	// preview renders flat frontmatter as a metadata table, but falls back to a
+	// raw code block when it contains nested values such as a todos list.
 	const lines: string[] = ["---", `name: ${yamlScalar(doc.name)}`];
 	if (doc.overview) lines.push(`overview: ${yamlScalar(doc.overview)}`);
-	lines.push("todos:");
-	for (const todo of todos) {
-		const id = todo.id?.trim() || slugify(todo.text) || `step-${todo.step}`;
-		lines.push(`  - id: ${id}`);
-		lines.push(`    content: ${JSON.stringify(todo.text)}`);
-		lines.push(`    status: ${todo.completed ? "completed" : "pending"}`);
-	}
 	lines.push(`isProject: ${doc.isProject ? "true" : "false"}`);
 	lines.push("---", "");
-	lines.push(normalizeBody(doc.body, doc.name));
+	lines.push(buildPlanBody(doc.body, doc.name, todos));
 	lines.push("");
 	return lines.join("\n");
 }
