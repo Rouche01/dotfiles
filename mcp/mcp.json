@@ -1,0 +1,62 @@
+{
+  "mcpServers": {
+    "ollama-fast": {
+      "command": "uvx",
+      "args": [
+        "mcp-ollama"
+      ],
+      "env": {
+        "OLLAMA_BASE_URL": "http://localhost:11434",
+        "OLLAMA_MODEL": "qwen2.5-coder:14b"
+      }
+    },
+    "context7": {
+      "url": "https://mcp.context7.com/mcp",
+      "headers": {
+        "CONTEXT7_API_KEY": "${CONTEXT7_API_KEY}"
+      }
+    },
+    "flowstep": {
+      "url": "https://api.flowstep.ai/mcp"
+    },
+    "tokenledger-ingest": {
+      "command": "npm",
+      "args": [
+        "run",
+        "mcp",
+        "--prefix",
+        "/Users/richardemate/Projects/tokenledger"
+      ]
+    },
+    "fleetloom": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@fleetloom/mcp@0.8.0"
+      ],
+      "env": {
+        "FLEETLOOM_BIN": "fleetloom",
+        "FLEETLOOM_INVENTORY": "~/.config/fleetloom/servers.json"
+      }
+    },
+    "incident-desk": {
+      "command": "/Users/richardemate/Projects/incident-desk/scripts/run-mcp.sh",
+      "env": {
+        "MCP_SEED": "none"
+      }
+    },
+    "directus": {
+      "url": "https://directus.hsv/mcp"
+    },
+    "fieldnotes": {
+      "command": "npm",
+      "args": [
+        "run",
+        "mcp",
+        "--silent",
+        "--prefix",
+        "/Users/richardemate/Projects/fieldnotes"
+      ]
+    }
+  }
+}
