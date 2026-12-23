@@ -14,7 +14,7 @@
 
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import {
 	CONFIG_DIR_NAME,
@@ -169,7 +169,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		});
 	}
 
-	/** Save the current plan to a markdown checklist. Returns the path, or undefined when there is no plan. */
+	/** Save the current plan document. Returns the path, or undefined when there is no plan. */
 	async function savePlan(ctx: ExtensionContext, name?: string): Promise<string | undefined> {
 		if (todoItems.length === 0) return undefined;
 		const path = name ? planPath(ctx, name) : (planFile ?? planPath(ctx));
@@ -177,6 +177,143 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		planFile = path;
 		persistState();
 		return path;
+	}
+
+	/** Ask what to do with the current plan: save, execute, refine, or stay. */
+	async function offerPlanNextActions(ctx: ExtensionContext): Promise<void> {
+		const todoListText = todoItems.map((t, i) => `${i + 1}. ☐ ${t.text}`).join("\n");
+		const planTodoListMessage = {
+			customType: "plan-todo-list",
+			content: `**Plan Steps (${todoItems.length}):**\n\n${todoListText}`,
+			display: true,
+		};
+
+		// ACP clients (e.g. pi-acp) support only select/confirm: editor/input
+		// requests are cancelled with a "not supported in ACP yet" message. Keep
+		// the multiline editor for the TUI and fall back to chatting elsewhere.
+		const canEditRefinement = ctx.mode === "tui";
+		const refineChoice = canEditRefinement ? "Refine the plan" : "Refine the plan (type next message)";
+		const choices = [
+			"Execute the plan (track progress)",
+			"Save plan to file",
+			"Stay in plan mode",
+			refineChoice,
+		];
+
+		// Saving keeps the plan open, so ask again until the user picks something else.
+		let choice: string | undefined;
+		while (true) {
+			choice = await ctx.ui.select("Plan mode - what next?", choices);
+
+			if (choice !== "Save plan to file") break;
+
+			const path = await savePlan(ctx);
+			if (path) {
+				ctx.ui.notify(`Saved plan to ${path}`, "info");
+			}
+		}
+
+		if (choice?.startsWith("Execute")) {
+			const firstTodoItem = todoItems[0];
+			if (!firstTodoItem) return;
+
+			planModeEnabled = false;
+			executionMode = true;
+			restoreNormalModeTools();
+			updateStatus(ctx);
+			persistState();
+
+			const remainingList = todoItems.map((t) => `${t.step}. ${t.text}`).join("\n");
+			const execMessage = `Execute the plan.
+
+Remaining steps:
+${remainingList}
+
+Start with: ${firstTodoItem.text}
+After completing a step, include a [DONE:n] tag in your response.`;
+			pi.sendMessage(planTodoListMessage, { deliverAs: "followUp" });
+			pi.sendMessage(
+				{ customType: "plan-mode-execute", content: execMessage, display: true },
+				{ triggerTurn: true, deliverAs: "followUp" },
+			);
+		} else if (choice === refineChoice) {
+			if (canEditRefinement) {
+				const refinement = await ctx.ui.editor("Refine the plan:", "");
+				if (refinement?.trim()) {
+					pi.sendMessage(planTodoListMessage, { deliverAs: "followUp" });
+					pi.sendUserMessage(refinement.trim(), { deliverAs: "followUp" });
+				}
+			} else {
+				// No free-text dialog available: ask the user to type the
+				// refinement as their next chat message. Plan mode stays active.
+				const hint =
+					'Describe the refinement in your next message (for example: "Change phase 2 to ..."). The plan will be revised and saved in place.';
+				ctx.ui.notify(hint, "info");
+				pi.sendMessage(
+					{ customType: "plan-refine-hint", content: `**Refine the plan**\n\n${hint}`, display: true },
+					{ triggerTurn: false },
+				);
+			}
+		}
+	}
+
+	/** Load a saved plan from .pi/plans back into plan mode. */
+	async function loadPlan(
+		ctx: ExtensionContext,
+		name?: string,
+	): Promise<{ path: string; document: PlanDocument } | undefined> {
+		const dir = resolve(ctx.cwd, CONFIG_DIR_NAME, "plans");
+		const files = (await readdir(dir).catch(() => [] as string[]))
+			.filter((file) => file.toLowerCase().endsWith(".md"))
+			.sort();
+		if (files.length === 0) {
+			ctx.ui.notify(`No saved plans found in ${dir}`, "warning");
+			return undefined;
+		}
+
+		let file: string | undefined;
+		if (name) {
+			const wanted = name.toLowerCase().endsWith(".md") ? name : `${name}.md`;
+			file =
+				files.find((candidate) => candidate === wanted) ??
+				files.find((candidate) => slugify(candidate.replace(/\.md$/i, "")) === slugify(name));
+			if (!file) {
+				ctx.ui.notify(`No saved plan named "${name}" in ${dir}`, "warning");
+				return undefined;
+			}
+		} else if (ctx.hasUI) {
+			const choice = await ctx.ui.select("Load which plan?", files);
+			if (!choice) return undefined;
+			file = choice;
+		} else {
+			ctx.ui.notify("Usage: /plan-load <name>", "warning");
+			return undefined;
+		}
+
+		const path = resolve(dir, file);
+		let content: string;
+		try {
+			content = await readFile(path, "utf8");
+		} catch (error) {
+			ctx.ui.notify(`Failed to read ${path}: ${(error as Error).message}`, "error");
+			return undefined;
+		}
+
+		const document = extractPlanDocument(content);
+		if (!document) {
+			ctx.ui.notify(`No plan with todo items found in ${path}`, "warning");
+			return undefined;
+		}
+
+		planDoc = document;
+		todoItems = document.todos;
+		planFile = path;
+		planModeEnabled = true;
+		executionMode = false;
+		enablePlanModeTools();
+		updateStatus(ctx);
+		persistState();
+		return { path, document };
 	}
 
 	function togglePlanMode(ctx: ExtensionContext): void {
@@ -224,6 +361,18 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 				return;
 			}
 			ctx.ui.notify(`Saved plan to ${path}`, "info");
+		},
+	});
+
+	pi.registerCommand("plan-load", {
+		description: "Load a saved plan from .pi/plans to refine or execute it",
+		handler: async (args, ctx) => {
+			const loaded = await loadPlan(ctx, args.trim() || undefined);
+			if (!loaded) return;
+			ctx.ui.notify(`Loaded plan "${loaded.document.name}" from ${loaded.path}`, "info");
+			if (ctx.hasUI) {
+				await offerPlanNextActions(ctx);
+			}
 		},
 	});
 
@@ -276,6 +425,9 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		if (event.messageType !== "user") return;
 
 		if (planModeEnabled) {
+			const savedPlanNote = planFile
+				? `The current plan is saved at ${planFile}. Read that file before revising it; when the user asks for changes, output the full updated plan document in the required shape below.\n\n`
+				: "";
 			return {
 				message: {
 					customType: "plan-mode-context",
@@ -290,7 +442,7 @@ Restrictions:
 Ask clarifying questions using the questionnaire tool.
 Use brave-search skill via bash for web research.
 
-Create a detailed plan document. Output it directly (do not wrap it in a code fence). Start with the title as the first line, with no YAML frontmatter or metadata above it:
+${savedPlanNote}Create a detailed plan document. Output it directly (do not wrap it in a code fence). Start with the title as the first line, with no YAML frontmatter or metadata above it:
 
 # <Short descriptive title in Title Case>
 
@@ -401,70 +553,38 @@ After completing a step, include a [DONE:n] tag in your response.`,
 		if (lastAssistant) {
 			const document = extractPlanDocument(getTextContent(lastAssistant));
 			if (document) {
+				// If the plan was already saved, upsert it so refinements update the file.
+				const previousAutoPath = planFile ? planPath(ctx) : undefined;
 				planDoc = document;
 				todoItems = document.todos;
+				if (planFile) {
+					let target = planFile;
+					// Auto-named files follow the plan title: move the file if the
+					// refined plan renamed it. Explicitly named files keep their path.
+					const nextAutoPath = planPath(ctx);
+					if (previousAutoPath === planFile && nextAutoPath !== planFile) {
+						target = nextAutoPath;
+						try {
+							await unlink(planFile);
+						} catch {
+							// Old file may already be gone.
+						}
+						planFile = target;
+					}
+					try {
+						await writePlanFile(target);
+						ctx.ui.notify(`Updated plan file ${target}`, "info");
+					} catch (error) {
+						ctx.ui.notify(`Failed to update plan file: ${(error as Error).message}`, "error");
+					}
+				}
 			}
 		}
 
 		if (todoItems.length === 0) return;
 		persistState();
 
-		// Show plan steps and prompt for next action
-		const todoListText = todoItems.map((t, i) => `${i + 1}. ☐ ${t.text}`).join("\n");
-		const planTodoListMessage = {
-			customType: "plan-todo-list",
-			content: `**Plan Steps (${todoItems.length}):**\n\n${todoListText}`,
-			display: true,
-		};
-
-		// Saving keeps the plan open, so ask again until the user picks something else.
-		let choice: string | undefined;
-		while (true) {
-			choice = await ctx.ui.select("Plan mode - what next?", [
-				"Execute the plan (track progress)",
-				"Save plan to file",
-				"Stay in plan mode",
-				"Refine the plan",
-			]);
-
-			if (choice !== "Save plan to file") break;
-
-			const path = await savePlan(ctx);
-			if (path) {
-				ctx.ui.notify(`Saved plan to ${path}`, "info");
-			}
-		}
-
-		if (choice?.startsWith("Execute")) {
-			const firstTodoItem = todoItems[0];
-			if (!firstTodoItem) return;
-
-			planModeEnabled = false;
-			executionMode = true;
-			restoreNormalModeTools();
-			updateStatus(ctx);
-			persistState();
-
-			const remainingList = todoItems.map((t) => `${t.step}. ${t.text}`).join("\n");
-			const execMessage = `Execute the plan.
-
-Remaining steps:
-${remainingList}
-
-Start with: ${firstTodoItem.text}
-After completing a step, include a [DONE:n] tag in your response.`;
-			pi.sendMessage(planTodoListMessage, { deliverAs: "followUp" });
-			pi.sendMessage(
-				{ customType: "plan-mode-execute", content: execMessage, display: true },
-				{ triggerTurn: true, deliverAs: "followUp" },
-			);
-		} else if (choice === "Refine the plan") {
-			const refinement = await ctx.ui.editor("Refine the plan:", "");
-			if (refinement?.trim()) {
-				pi.sendMessage(planTodoListMessage, { deliverAs: "followUp" });
-				pi.sendUserMessage(refinement.trim(), { deliverAs: "followUp" });
-			}
-		}
+		await offerPlanNextActions(ctx);
 	});
 
 	// Restore state on session start/resume

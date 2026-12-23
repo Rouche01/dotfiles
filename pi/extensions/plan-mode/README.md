@@ -17,6 +17,7 @@ Read-only exploration mode for safe code analysis.
 - `/plan` - Toggle plan mode
 - `/todos` - Show current plan progress
 - `/plan-save [name]` - Save the current plan to `.pi/plans/<name>.md` (defaults to the plan title, then session name or id)
+- `/plan-load [name]` - Load a saved plan from `.pi/plans/` (pick from a list when no name is given) to refine or execute it
 - `Ctrl+Alt+P` - Toggle plan mode (shortcut)
 
 ## Usage
@@ -57,6 +58,23 @@ the last section of the document.
 Choosing **Save plan to file** (or running `/plan-save <name>`) writes the
 full plan document to `.pi/plans/<slug>.md` in the current project, where
 `<slug>` comes from the plan's `#` title (falling back to the session name or id).
+
+Once a plan file exists, later plan revisions **upsert** it automatically —
+choosing **Refine the plan** and sending a refinement rewrites the same file
+with the new plan and todos (no need to pick "Save plan to file" again). If
+the plan was auto-named and its title changes, the file is moved to the new
+slug; an explicitly named file (`/plan-save my-plan`) keeps its path.
+
+Refinement doesn't require the original plan-mode session: run
+`/plan-load [name]` in any session to read a saved plan back into plan mode
+(with its todos and progress restored), then pick **Refine the plan** or
+**Execute the plan** from the dialog. The loaded file path is included in the
+plan-mode context so the model reads and revises the saved plan.
+
+In the pi TUI, **Refine the plan** opens a multiline editor. ACP clients such
+as pi-acp don't support free-text dialogs, so there the option reads **Refine
+the plan (type next message)**: plan mode stays active and you describe the
+change in chat; the model then revises and saves the plan in place.
 
 While executing, todo checkboxes are rewritten from `- [ ]` to `- [x]` so the
 file tracks progress and survives the session. The file is updated through
