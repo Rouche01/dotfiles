@@ -63,3 +63,13 @@ export PATH="$PATH:/Users/richardemate/go/bin"
 if [ -f "$HOME/.zshrc.local" ]; then
   source "$HOME/.zshrc.local"
 fi
+
+# Open the scratch workspace when Zed is launched without a path, so the
+# agent panel always has a project to talk to.
+zed() {
+  if [ "$#" -eq 0 ]; then
+    command zed "$HOME/scratch"
+  else
+    command zed "$@"
+  fi
+}

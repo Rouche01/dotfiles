@@ -34,7 +34,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@fleetloom/mcp@0.8.0"
+        "@fleetloom/mcp@0.10.0"
       ],
       "env": {
         "FLEETLOOM_BIN": "fleetloom",
