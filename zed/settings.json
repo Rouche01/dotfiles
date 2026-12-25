@@ -14,15 +14,11 @@
       "default_config_options": {
         "model": "openrouter/deepseek/deepseek-v4.1-flash-1214"
       },
-      "type": "registry"
-    }
-  },
-  "agent_server_overrides": {
-    "pi-acp": {
       "env": {
         "PI_ACP_ENABLE_EMBEDDED_CONTEXT": "true",
         "NODE_EXTRA_CA_CERTS": "/Users/richardemate/.config/mcp/caddy-local-root-ca.pem"
-      }
+      },
+      "type": "registry"
     }
   },
   "agent": {
