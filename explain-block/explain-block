@@ -472,8 +472,12 @@ def symbol_matches(symbol: str, item_name: str) -> bool:
 def pick_workdir(file_path: Path, root: str | None, text_lang: str) -> str:
     """The language server must be rooted at a real project (Cargo.toml / go.mod).
     ZED_WORKTREE_ROOT may be a monorepo folder with no manifest, where rust-analyzer fails
-    with FetchWorkspaceError and never publishes diagnostics."""
+    with FetchWorkspaceError and never publishes diagnostics. Prefer ZED_WORKTREE_ROOT when
+    it *is* a manifest root (it matches the workspaceFolders Zed sends, which is what lets
+    lspmux share one rust-analyzer with Zed); otherwise the nearest manifest above the file."""
     marker = "Cargo.toml" if text_lang == "rust" else "go.mod"
+    if root and Path(root).is_dir() and (Path(root) / marker).is_file():
+        return str(Path(root))
     cur = file_path.parent
     for _ in range(40):
         if (cur / marker).is_file():
@@ -584,7 +588,8 @@ def find_rust_analyzer() -> str | None:
                 ):
                     found.append(p)
     if found:
-        return str(sorted(found)[-1])
+        # Newest by mtime, name as tie-break: robust to Zed changing the naming scheme.
+        return str(max(found, key=lambda p: (p.stat().st_mtime, p.name)))
     candidate = shutil.which("rust-analyzer")
     if candidate:
         try:
@@ -596,20 +601,65 @@ def find_rust_analyzer() -> str | None:
     return None
 
 
-def lsp_command(lang: str) -> str | None:
+def find_lspmux() -> str | None:
+    p = shutil.which("lspmux")
+    if p:
+        return p
+    for cand in (Path.home() / ".cargo/bin/lspmux", Path.home() / ".local/bin/lspmux"):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
+
+
+def use_lspmux() -> bool:
+    """Opt-in: EXPLAIN_BLOCK_USE_LSPMUX=1 routes rust-analyzer through the shared lspmux
+    server (only when lspmux is installed and its server is reachable) so Zed and this
+    tool share one rust-analyzer instance. Otherwise the tool spawns its own directly."""
+    if os.environ.get("EXPLAIN_BLOCK_USE_LSPMUX", "").strip().lower() not in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    ):
+        return False
+    exe = find_lspmux()
+    if not exe:
+        return False
+    try:
+        res = subprocess.run([exe, "status"], capture_output=True, text=True, timeout=3)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def lsp_command(lang: str):
+    """Argv list for the language server process, or None."""
     if lang == "rust":
-        return find_rust_analyzer()
+        ra = find_rust_analyzer()
+        if not ra:
+            return None
+        if use_lspmux():
+            # Use the same --server-path string Zed's lsp config uses: lspmux keys shared
+            # instances on (workspace, environment, server command), so the wrapper path
+            # must match exactly or a second rust-analyzer gets spawned.
+            wrapper = Path.home() / ".local/bin/zed-rust-analyzer"
+            server_path = (
+                str(wrapper) if wrapper.is_file() and os.access(wrapper, os.X_OK) else ra
+            )
+            return [find_lspmux(), "client", "--server-path", server_path]
+        return [ra]
     if lang == "go":
         gopls = shutil.which("gopls")
-        if gopls:
-            return gopls
-        for cand in (
-            Path.home() / "go/bin/gopls",
-            Path("/opt/homebrew/bin/gopls"),
-            Path("/usr/local/bin/gopls"),
-        ):
-            if cand.is_file() and os.access(cand, os.X_OK):
-                return str(cand)
+        if not gopls:
+            for cand in (
+                Path.home() / "go/bin/gopls",
+                Path("/opt/homebrew/bin/gopls"),
+                Path("/usr/local/bin/gopls"),
+            ):
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    gopls = str(cand)
+                    break
+        return [gopls] if gopls else None
     return None
 
 
@@ -965,9 +1015,40 @@ def _collect_facts(client, uri, lines, start_line, end_line, lang, diagnostics):
     if diag_out:
         sections.append("Diagnostics:")
         sections.extend(f"  {x}" for x in diag_out)
-    else:
+    elif diagnostics is not None:
         sections.append("Diagnostics: none")
+    # diagnostics is None → shared server did not republish them; omit the section
     return "\n".join(sections)
+
+
+def _await_shared_ready(client, uri, since_index, range_, timeout_s=25.0):
+    """Readiness for an lspmux-shared rust-analyzer. lspmux suppresses didOpen when another
+    client (Zed) already has the file open, and rust-analyzer does not re-publish unchanged
+    diagnostics, so diagnostics may never arrive; accept a non-empty inlayHint answer as
+    readiness instead, and pick up diagnostics if they do show up. Returns (diags, hints)
+    where diags is None when no diagnostics notification was seen."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        for n in reversed(client.notifications[since_index:]):
+            if n.get("method") == "textDocument/publishDiagnostics":
+                p = n.get("params") or {}
+                if p.get("uri") == uri:
+                    return p.get("diagnostics") or [], []
+        try:
+            res = client.request(
+                "textDocument/inlayHint",
+                {"textDocument": {"uri": uri}, "range": range_},
+                timeout=10,
+            )
+            hints = res.get("result") or []
+        except TimeoutError:
+            hints = []
+        if hints:
+            return None, hints
+        if client.proc.poll() is not None:
+            return None, []
+        time.sleep(0.35)
+    return None, []
 
 
 def _ready_failure_detail(client, info):
@@ -991,7 +1072,7 @@ def build_fact_sheet(lang, file_path, workdir, text, lines, start_line, end_line
         return "unavailable", f"no language server found for {lang}"
     uri = "file://" + str(file_path)
     try:
-        client = LspClient([cmd], workdir)
+        client = LspClient(cmd, workdir)
     except OSError as exc:
         return "unavailable", f"cannot start language server: {exc}"
     try:
@@ -1000,6 +1081,21 @@ def build_fact_sheet(lang, file_path, workdir, text, lines, start_line, end_line
             "textDocument/didOpen",
             {"textDocument": {"uri": uri, "languageId": lang, "version": 1, "text": text}},
         )
+        if use_lspmux():
+            client.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": 2},
+                    "contentChanges": [{"text": text}],
+                },
+            )
+            start0 = max(0, start_line - 1)
+            end0 = min(end_line - 1, len(lines) - 1)
+            rng = {"start": {"line": start0, "character": 0}, "end": {"line": end0 + 1, "character": 0}}
+            diags, hints = _await_shared_ready(client, uri, 0, rng)
+            if diags is None and not hints:
+                return "unavailable", "shared rust-analyzer did not answer (lspmux)"
+            return "ok", _collect_facts(client, uri, lines, start_line, end_line, lang, diags)
         diagnostics, info = _await_ready(client, uri, timeout_s=LSP_READY_TIMEOUT_S)
         if diagnostics is None:
             return (
@@ -1020,7 +1116,8 @@ DAEMON_IDLE_S = 1800
 
 
 def _daemon_socket(lang, workdir):
-    key = hashlib.sha1((lang + "|" + workdir).encode()).hexdigest()[:12]
+    mode = "lspmux" if use_lspmux() else "direct"
+    key = hashlib.sha1((lang + "|" + workdir + "|" + mode).encode()).hexdigest()[:12]
     return Path(tempfile.gettempdir()) / f"explain-block-{os.getuid()}" / f"{lang}-{key}.sock"
 
 
@@ -1103,12 +1200,24 @@ def _daemon_handle(client, opened, lang, req):
     if entry is not None and entry[0] != h:
         client.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
         entry = None
+    lines = text.split("\n")
+    shared = use_lspmux()
     if entry is None:
         mark = len(client.notifications)
         client.notify(
             "textDocument/didOpen",
             {"textDocument": {"uri": uri, "languageId": lang, "version": 1, "text": text}},
         )
+        if shared:
+            # lspmux suppresses didOpen when another client (Zed) already has this file
+            # open; didChange is forwarded verbatim (same text: Zed saved before the task).
+            client.notify(
+                "textDocument/didChange",
+                {
+                    "textDocument": {"uri": uri, "version": 2},
+                    "contentChanges": [{"text": text}],
+                },
+            )
         # Mark the doc open immediately: a retry after a timeout must not send a second
         # didOpen (rust-analyzer logs "duplicate DidOpenTextDocument" and then never
         # publishes diagnostics for it).
@@ -1116,18 +1225,34 @@ def _daemon_handle(client, opened, lang, req):
         diags = None
     else:
         _, mark, diags = entry
-    if diags is None:
-        diags, info = _await_ready(
-            client, uri, since_index=mark, require_idle=False, timeout_s=30
-        )
-        if diags is None:
-            return {
-                "status": "unavailable",
-                "reason": f"daemon: no diagnostics after didOpen ({_ready_failure_detail(client, info)})",
-            }
-        opened[uri] = (h, mark, diags)
-    lines = text.split("\n")
-    facts = _collect_facts(client, uri, lines, req["start"], req["end"], lang, diags)
+    if diags == "unknown":
+        pass  # resolved earlier: shared server does not republish diagnostics
+    elif diags is None:
+        if shared:
+            start0 = max(0, req["start"] - 1)
+            end0 = min(req["end"] - 1, len(lines) - 1)
+            rng = {"start": {"line": start0, "character": 0}, "end": {"line": end0 + 1, "character": 0}}
+            got_diags, got_hints = _await_shared_ready(client, uri, mark, rng)
+            if got_diags is None and not got_hints:
+                return {
+                    "status": "unavailable",
+                    "reason": "daemon: shared rust-analyzer did not answer (lspmux)",
+                }
+            diags = got_diags if got_diags is not None else "unknown"
+            opened[uri] = (h, mark, diags)
+        else:
+            diags, info = _await_ready(
+                client, uri, since_index=mark, require_idle=False, timeout_s=30
+            )
+            if diags is None:
+                return {
+                    "status": "unavailable",
+                    "reason": f"daemon: no diagnostics after didOpen ({_ready_failure_detail(client, info)})",
+                }
+            opened[uri] = (h, mark, diags)
+    facts = _collect_facts(
+        client, uri, lines, req["start"], req["end"], lang, None if diags == "unknown" else diags
+    )
     return {"status": "ok", "text": facts}
 
 
@@ -1150,7 +1275,7 @@ def _daemon_main(lang, workdir):
         return 1
     srv.settimeout(60)
     try:
-        client = LspClient([cmd], workdir)
+        client = LspClient(cmd, workdir)
         _initialize_lsp(client, workdir)
     except Exception:
         try:

@@ -1,0 +1,7 @@
+# lspmux config (symlinked to ~/Library/Application Support/lspmux/config.toml)
+#
+# Clients are matched to an existing shared language-server instance by
+# (workspace folder, environment). Pass no environment variables so Zed (GUI
+# process env) and the explain-block Zed task (login-shell env) produce the
+# same signature and therefore share one instance.
+pass_environment = []

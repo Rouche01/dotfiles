@@ -28,6 +28,18 @@
     },
     "commit_message_instructions": "Use Conventional Commits: <type>(<scope>): <description>."
   },
+  "lsp": {
+    "rust-analyzer": {
+      "binary": {
+        "path": "/Users/richardemate/.cargo/bin/lspmux",
+        "arguments": [
+          "client",
+          "--server-path",
+          "/Users/richardemate/.local/bin/zed-rust-analyzer"
+        ]
+      }
+    }
+  },
   "base_keymap": "Cursor",
   "ui_font_size": 16,
   "buffer_font_size": 15,

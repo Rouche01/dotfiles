@@ -60,6 +60,39 @@ whether diagnostics arrived, active progress tokens, server stderr tail), and ex
 it does not fall back to a model-only answer. Typical warm call: ~0.1 s facts + the model
 call (~3–7 s); first call for a project pays the rust-analyzer load once.
 
+### Shared rust-analyzer via lspmux (opt-in)
+
+Set `EXPLAIN_BLOCK_USE_LSPMUX=1` to route Rust through **lspmux** (formerly
+`ra-multiplex`), a proxy that lets several LSP clients share one language-server instance
+per workspace — so `explain-block` and Zed talk to the *same* rust-analyzer instead of
+two. If the env var is unset, or lspmux is missing / its server is not running, the tool
+falls back to the direct rust-analyzer path above (daemon socket key includes the mode,
+so `direct` and `lspmux` daemons do not collide).
+
+Setup (already done on this machine):
+
+- `cargo install lspmux`; config at `~/Library/Application Support/lspmux/config.toml`
+  (dotfiles `lspmux/config.toml`) with `pass_environment = []` so the GUI (Zed) and the
+  login-shell task produce the same `(workspace, env)` signature and share one instance.
+- `lspmux server` runs as the LaunchAgent `dev.lspmux.server` (dotfiles
+  `lspmux/dev.lspmux.server.plist` → `~/Library/LaunchAgents/`), with a PATH that includes
+  cargo so the shared server can find `cargo`/`rustc`.
+- Zed `lsp.rust-analyzer.binary` = `~/.cargo/bin/lspmux` with args
+  `client --server-path ~/.local/bin/zed-rust-analyzer`. That wrapper (`dotfiles/bin/zed-rust-analyzer`)
+  execs the newest rust-analyzer binary Zed has downloaded, so **Zed updating rust-analyzer
+  does not break anything** — no path is pinned to a dated binary. `find_rust_analyzer()`
+  in the script also picks newest by mtime.
+- `explain-block` passes the *same* `--server-path` wrapper string to `lspmux client`.
+  lspmux keys instances on `(workspace, env, server command)` — a mismatched string
+  spawns a second rust-analyzer.
+
+lspmux behaviour to know: when another client (Zed) already has a file open, lspmux
+suppresses our `didOpen`; and rust-analyzer does not republish unchanged diagnostics. So in
+lspmux mode the daemon sends a full-text `didChange` after `didOpen` and treats a
+non-empty `inlayHint` answer as readiness; the `Diagnostics:` section is omitted when no
+diagnostics notification was seen (rather than claiming "none"). Measured: shared call
+~3.9 s total (3.3 s model), attach to Zed's instance, no new rust-analyzer process.
+
 Progress: while waiting, the terminal shows a one-line spinner
 (`⠋ reading types from the language server (3s)`, then `⠋ asking the model (2s)`), erased
 before the result is printed. Only when stdout is a TTY; `NO_SPINNER=1` disables it.

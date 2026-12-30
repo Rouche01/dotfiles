@@ -2,6 +2,7 @@
   {
     "label": "explain block",
     "command": "explain-block",
+    "env": { "EXPLAIN_BLOCK_USE_LSPMUX": "1" },
     "reveal": "always",
     "reveal_target": "dock",
     "hide": "never",
