@@ -61,7 +61,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "@useapron/mcp"
+        "@useapron/mcp@0.4.2"
       ],
       "env": {
         "COMPUTER_GATEWAY_URL": "http://localhost:9000",

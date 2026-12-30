@@ -7,5 +7,6 @@ pi/auth.json
 pi/sessions/
 pi/trust.json
 pi/plans
+.pi/
 **/.env.local
 **/node_modules/
