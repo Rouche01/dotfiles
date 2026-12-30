@@ -38,6 +38,44 @@ def find_rust_analyzer() -> str | None:
     return None
 
 
+def _zed_dirs() -> list[Path]:
+    return [
+        Path.home() / "Library/Application Support/Zed",
+        Path.home() / ".local/share/zed",
+    ]
+
+
+def find_zed_node() -> str | None:
+    """Zed's bundled Node, the way Zed itself launches Node language servers. The task's
+    login shell may resolve `node` to an old nvm default, so prefer Zed's copy."""
+    cands = []
+    for base in _zed_dirs():
+        node_dir = base / "node"
+        if node_dir.is_dir():
+            for p in node_dir.glob("*/bin/node"):
+                if p.is_file() and os.access(p, os.X_OK):
+                    cands.append(p)
+    if cands:
+        return str(sorted(cands)[-1])
+    return shutil.which("node")
+
+
+def _python_lsp_command():
+    """basedpyright as installed/downloaded by Zed, launched with Zed's bundled Node."""
+    entry_rel = Path("languages/basedpyright/node_modules/basedpyright/langserver.index.js")
+    for base in _zed_dirs():
+        entry = base / entry_rel
+        if entry.is_file():
+            node = find_zed_node()
+            if node:
+                return [node, str(entry), "--stdio"]
+    for name in ("basedpyright-langserver", "pyright-langserver"):
+        p = shutil.which(name)
+        if p:
+            return [p, "--stdio"]
+    return None
+
+
 def find_lspmux() -> str | None:
     p = shutil.which("lspmux")
     if p:
@@ -133,4 +171,6 @@ def _lsp_command(lang: str):
             # documents and diagnostics behave normally (no lspmux-style suppression).
             return [gopls, "-remote=auto"]
         return [gopls]
+    if lang == "python":
+        return _python_lsp_command()
     return None

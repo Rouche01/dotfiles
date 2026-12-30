@@ -10,6 +10,7 @@ from . import languages
 from .lsp_client import (
     LSP_READY_TIMEOUT_S,
     LspClient,
+    LspUnresponsive,
     _await_ready,
     _await_shared_ready,
     _ready_failure_detail,
@@ -73,7 +74,7 @@ def _hover_candidates(lines, start0, end0, lang, limit=16):
     seen = {}
     for idx in range(max(0, start0), min(len(lines) - 1, end0) + 1):
         code = lines[idx]
-        cut = code.find("//")
+        cut = code.find("#") if lang == "python" else code.find("//")
         if cut != -1:
             code = code[:cut]
         if not code.strip():
@@ -95,15 +96,17 @@ def _hover_candidates(lines, start0, end0, lang, limit=16):
     return [(tok, v[2], v[3]) for tok, v in ordered[:limit]]
 
 
-def _initialize_lsp(client, workdir):
+def _initialize_lsp(client, workdir, lang: str = "rust"):
+    # Per-language capabilities/options come from the language module. For Rust this disables
+    # flycheck (`checkOnSave: false`, `check.command: off`): cargo check is slow and contends
+    # with Zed's own rust-analyzer for the cargo lock.
+    init_options = getattr(languages.get(lang), "INIT_OPTIONS", {})
     client.request(
         "initialize",
         {
             "processId": os.getpid(),
             "rootUri": "file://" + workdir,
-            # We never need cargo check output; flycheck is slow and contends with Zed's
-            # own rust-analyzer for the cargo lock.
-            "initializationOptions": {"checkOnSave": False, "check": {"command": "off"}},
+            "initializationOptions": init_options,
             "capabilities": {
                 "window": {"workDoneProgress": True},
                 "textDocument": {
@@ -130,9 +133,13 @@ def _collect_facts(client, uri, lines, start_line, end_line, lang, diagnostics):
     }
 
     raw_hints = []
-    if lang == "rust":
-        # Hints can still be empty just after priming; retry briefly before giving up.
-        retry_until = time.monotonic() + 3.0
+    if getattr(languages.get(lang), "INLAY_HINTS", False):
+        # rust-analyzer can return empty/partial hints right after priming, so retry briefly
+        # for Rust only. Other servers (basedpyright) answer synchronously — an empty result
+        # is a real "no hints in this range" and retrying would just waste 3 s.
+        retry = lang == "rust"
+        retry_until = time.monotonic() + (3.0 if retry else 0.0)
+        request_timeouts = 0
         while True:
             try:
                 res = client.request(
@@ -143,7 +150,10 @@ def _collect_facts(client, uri, lines, start_line, end_line, lang, diagnostics):
                 raw_hints = res.get("result") or []
             except TimeoutError:
                 raw_hints = []
-            if raw_hints or time.monotonic() >= retry_until:
+                request_timeouts += 1
+                if request_timeouts >= 2:
+                    raise LspUnresponsive("inlayHint")
+            if raw_hints or not retry or time.monotonic() >= retry_until:
                 break
             time.sleep(0.3)
 
@@ -178,6 +188,9 @@ def _collect_facts(client, uri, lines, start_line, end_line, lang, diagnostics):
                 timeout=10,
             )
         except TimeoutError:
+            request_timeouts += 1
+            if request_timeouts >= 2:
+                raise LspUnresponsive("hover")
             continue
         txt = _hover_text(res.get("result"))
         if txt:
@@ -223,7 +236,7 @@ def build_fact_sheet(lang, file_path, workdir, text, lines, start_line, end_line
     except OSError as exc:
         return "unavailable", f"cannot start language server: {exc}"
     try:
-        _initialize_lsp(client, workdir)
+        _initialize_lsp(client, workdir, lang)
         client.notify(
             "textDocument/didOpen",
             {"textDocument": {"uri": uri, "languageId": lang, "version": 1, "text": text}},
@@ -259,6 +272,8 @@ def build_fact_sheet(lang, file_path, workdir, text, lines, start_line, end_line
                 f"language server did not become ready ({_ready_failure_detail(client, info)})",
             )
         return "ok", _collect_facts(client, uri, lines, start_line, end_line, lang, diagnostics)
+    except LspUnresponsive as exc:
+        return "unavailable", f"language server stopped responding ({exc})"
     except TimeoutError as exc:
         return "unavailable", f"language server timed out ({exc})"
     finally:

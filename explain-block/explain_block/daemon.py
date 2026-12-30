@@ -12,7 +12,14 @@ import tempfile
 import time
 from pathlib import Path
 
-from .lsp_client import LspClient, _await_ready, _await_shared_ready, _ready_failure_detail
+from . import languages
+from .lsp_client import (
+    LspClient,
+    LspUnresponsive,
+    _await_ready,
+    _await_shared_ready,
+    _ready_failure_detail,
+)
 from .lsp_facts import _collect_facts, _hover_candidates, _initialize_lsp, build_fact_sheet
 from .servers import lsp_command, use_lspmux
 
@@ -172,8 +179,14 @@ def _daemon_handle(client, opened, lang, req):
             diags = got_diags if got_diags is not None else "unknown"
             opened[uri] = (h, mark, diags)
         else:
+            liveness = 3.0 if getattr(languages.get(lang), "LIVENESS_PROBE", False) else None
             diags, info = _await_ready(
-                client, uri, since_index=mark, require_idle=False, timeout_s=30
+                client,
+                uri,
+                since_index=mark,
+                require_idle=False,
+                timeout_s=30,
+                liveness_every=liveness,
             )
             if diags is None:
                 return {
@@ -181,10 +194,50 @@ def _daemon_handle(client, opened, lang, req):
                     "reason": f"daemon: no diagnostics after didOpen ({_ready_failure_detail(client, info)})",
                 }
             opened[uri] = (h, mark, diags)
-    facts = _collect_facts(
-        client, uri, lines, req["start"], req["end"], lang, None if diags == "unknown" else diags
-    )
+    if not shared:
+        # Cheap liveness ping. The cached-diagnostics path below skips _await_ready, so a
+        # server that went silent after an earlier request would otherwise make every
+        # hover wait its full 10 s timeout. documentSymbol answers in ~0 ms when alive.
+        try:
+            client.request(
+                "textDocument/documentSymbol",
+                {"textDocument": {"uri": uri}},
+                timeout=2.0,
+            )
+        except TimeoutError:
+            return {
+                "status": "unavailable",
+                "reason": "daemon: language server unresponsive (no documentSymbol answer)",
+            }
+    try:
+        facts = _collect_facts(
+            client, uri, lines, req["start"], req["end"], lang, None if diags == "unknown" else diags
+        )
+    except LspUnresponsive as exc:
+        return {
+            "status": "unavailable",
+            "reason": f"daemon: language server stopped responding ({exc})",
+        }
     return {"status": "ok", "text": facts}
+
+
+def _start_client(lang, workdir):
+    """Spawn and initialize a language-server client; None on failure."""
+    cmd = lsp_command(lang)
+    if not cmd:
+        return None
+    client = None
+    try:
+        client = LspClient(cmd, workdir)
+        _initialize_lsp(client, workdir, lang)
+        return client
+    except Exception:
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+        return None
 
 
 def _daemon_main(lang, workdir):
@@ -205,10 +258,8 @@ def _daemon_main(lang, workdir):
     except OSError:
         return 1
     srv.settimeout(60)
-    try:
-        client = LspClient(cmd, workdir)
-        _initialize_lsp(client, workdir)
-    except Exception:
+    client = _start_client(lang, workdir)
+    if client is None:
         try:
             srv.close()
         except Exception:
@@ -237,7 +288,26 @@ def _daemon_main(lang, workdir):
                     conn.close()
                     continue
                 req = json.loads(line.decode())
+                # A long-lived language server can go silent for new documents (observed:
+                # basedpyright stopped publishing diagnostics after earlier requests). If a
+                # request comes back unavailable, recycle the server and retry once so the
+                # daemon recovers instead of failing every later request.
+                if client.proc.poll() is not None:
+                    fresh = _start_client(lang, workdir)
+                    if fresh is not None:
+                        client = fresh
+                        opened.clear()
                 resp = _daemon_handle(client, opened, lang, req)
+                if resp.get("status") == "unavailable":
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                    opened.clear()
+                    fresh = _start_client(lang, workdir)
+                    if fresh is not None:
+                        client = fresh
+                        resp = _daemon_handle(client, opened, lang, req)
                 conn.sendall((json.dumps(resp) + "\n").encode())
             except Exception as exc:
                 try:

@@ -124,12 +124,30 @@ class LspClient:
                 pass
 
 
-def _await_ready(client, uri, since_index=0, require_idle=True, timeout_s=LSP_READY_TIMEOUT_S):
+class LspUnresponsive(Exception):
+    """The language server stopped answering requests (silent/hung); recycle it."""
+
+
+def _await_ready(
+    client,
+    uri,
+    since_index=0,
+    require_idle=True,
+    timeout_s=LSP_READY_TIMEOUT_S,
+    liveness_every=None,
+    probe_timeout=4.0,
+):
     """Wait for a publishDiagnostics notification for uri after `since_index` and, when
     require_idle, for all $/progress work to finish (rust-analyzer's cache priming returns
-    partial hints: 0 -> 5 -> 0 -> 29). Returns (diagnostics | None, info)."""
+    partial hints: 0 -> 5 -> 0 -> 29). Returns (diagnostics | None, info).
+
+    liveness_every: when set, after that many seconds without diagnostics send a cheap
+    textDocument/documentSymbol request; if the server does not answer within probe_timeout
+    it is silent/hung -> return early with info['unresponsive'] = True so the caller can
+    recycle it instead of waiting for the full timeout."""
     started = time.monotonic()
     deadline = started + timeout_s
+    last_probe = started
     diag = None
     active = set()
     while time.monotonic() < deadline:
@@ -160,6 +178,21 @@ def _await_ready(client, uri, since_index=0, require_idle=True, timeout_s=LSP_RE
                 "active": [],
                 "diagnostics_seen": True,
             }
+        if liveness_every and (time.monotonic() - last_probe) >= liveness_every:
+            try:
+                client.request(
+                    "textDocument/documentSymbol",
+                    {"textDocument": {"uri": uri}},
+                    timeout=probe_timeout,
+                )
+            except TimeoutError:
+                return None, {
+                    "unresponsive": True,
+                    "waited": time.monotonic() - started,
+                    "diagnostics_seen": diag is not None,
+                    "active": sorted(active),
+                }
+            last_probe = time.monotonic()
         if client.proc.poll() is not None:
             return None, {
                 "exited": True,
@@ -233,13 +266,27 @@ def _await_shared_ready(client, uri, since_index, range_, probe_positions=None, 
     return None, False
 
 
+def _last_log_message(client) -> str:
+    for n in reversed(client.notifications):
+        if n.get("method") == "window/logMessage":
+            msg = (n.get("params") or {}).get("message")
+            if msg:
+                return " ".join(str(msg).split())[:160]
+    return ""
+
+
 def _ready_failure_detail(client, info):
     parts = [f"waited {info.get('waited', 0):.1f}s"]
     if info.get("exited"):
         parts.append("server exited")
+    if info.get("unresponsive"):
+        parts.append("server unresponsive (no documentSymbol answer)")
     parts.append("diagnostics seen" if info.get("diagnostics_seen") else "no diagnostics")
     if info.get("active"):
         parts.append("active progress: " + ", ".join(info["active"][:3]))
+    log = _last_log_message(client)
+    if log:
+        parts.append("last log: " + log)
     tail = client.stderr_tail()
     if tail:
         parts.append("stderr: " + tail)

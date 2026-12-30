@@ -119,7 +119,7 @@ def main(argv=None) -> int:
     suffix = file_path.suffix.lower()
     lang = languages.language_for_suffix(suffix)
     if not lang:
-        print(f"unsupported file type '{suffix}' — only Rust and Go are supported")
+        print(f"unsupported file type '{suffix}' — supported languages: Rust, Go, Python")
         return 1
     try:
         text = file_path.read_text(encoding="utf-8", errors="replace")

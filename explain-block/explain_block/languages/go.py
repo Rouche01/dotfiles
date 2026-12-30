@@ -10,6 +10,9 @@ KEYWORDS = frozenset(
     "interface map package range return select struct switch type var true false nil iota".split()
 )
 ROOT_MARKERS = ("go.mod",)
+INLAY_HINTS = False
+INIT_OPTIONS = {}
+LIVENESS_PROBE = False
 
 GO_FUNC_RE = re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)")
 GO_TYPE_RE = re.compile(r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)")

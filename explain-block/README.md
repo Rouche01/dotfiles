@@ -1,7 +1,7 @@
 # explain-block
 
 A Zed task that turns the function (or selection, or line) under the cursor into a short
-plain-language gist, so unfamiliar Rust or Go code stops being a black box.
+plain-language gist, so unfamiliar Rust, Go or Python code stops being a black box.
 
 ## What it does
 
@@ -23,16 +23,24 @@ and builds a `Fact sheet (from the language server)` section for the range:
   call arguments) + `textDocument/hover` on up to 16 identifiers (calls/methods first,
   then types) + `publishDiagnostics` for the range.
 - **Go** → gopls: hover + diagnostics (gopls returns no inlay hints, so no types list).
+- **Python** → basedpyright: inlay hints + hover + diagnostics (no lspmux sharing —
+  basedpyright has no daemon mode; it runs as a direct server inside our warm daemon).
 
-Workdir: the language server is rooted at the **nearest `Cargo.toml` / `go.mod` walking up from
-the file** — not at `ZED_WORKTREE_ROOT`. A monorepo worktree root may have
-no manifest there; rust-analyzer then fails with `FetchWorkspaceError` and never publishes
-diagnostics. `ZED_WORKTREE_ROOT` is only a fallback when no manifest is found.
+Workdir: the language server is rooted at the **nearest project marker walking up from
+the file** — not at `ZED_WORKTREE_ROOT`. Markers: `Cargo.toml` (Rust), `go.mod` (Go),
+`pyproject.toml` / `pyrightconfig.json` / `setup.py` / `setup.cfg` / `requirements.txt`
+(Python). A monorepo worktree root may have no manifest there; rust-analyzer then fails
+with `FetchWorkspaceError` and never publishes diagnostics. `ZED_WORKTREE_ROOT` is only
+a fallback when no manifest is found.
 
 Requirements: rust-analyzer is taken from Zed's download
 (`~/Library/Application Support/Zed/languages/rust-analyzer/rust-analyzer-*`, newest first)
 because the rustup proxy on PATH has no component installed; fallback is a `rust-analyzer`
-on PATH that answers `--version`. gopls comes from PATH / `~/go/bin/gopls`.
+on PATH that answers `--version`. gopls comes from PATH / `~/go/bin/gopls`. basedpyright is
+taken from Zed's download (`~/Library/Application Support/Zed/languages/basedpyright/
+node_modules/basedpyright/langserver.index.js`) and launched with **Zed's bundled Node**
+(`<zed>/node/*/bin/node --stdio`) — the task login shell's `node` may be an old nvm default;
+fallbacks are `basedpyright-langserver` / `pyright-langserver` on PATH.
 
 Readiness: after `textDocument/didOpen` the client waits until diagnostics for the file
 arrive **and** all `$/progress` work is idle (rust-analyzer primes its cache; fetching hints
@@ -118,7 +126,9 @@ before the result is printed. Only when stdout is a TTY; `NO_SPINNER=1` disables
    context only.
 2. **No selection, cursor inside an item** → explain that whole item: function/method,
    struct, enum, trait, union, impl block, type alias, const, static, mod (Rust), or
-   func, type, var, const (Go). Preceding doc comments and attributes are included.
+   func, type, var, const (Go), or `def` / `async def` / `class` (Python; indentation
+   defines the block, contiguous decorators `@...` and `#` comments above are included).
+   Preceding doc comments and attributes are included.
 3. **No selection, cursor not inside any item** (e.g. a `use`/`import` line, an attribute,
    a `mod` declaration) → explain the current line.
 4. Line is blank/whitespace → `nothing to explain here`.
@@ -139,7 +149,7 @@ explain-block/explain_block/           the package (Python 3, stdlib only)
   lsp_client.py                        LspClient + readiness waits
   lsp_facts.py                         hover/inlay-hint/diagnostics fact sheet
   daemon.py                            warm LSP daemon (unix socket)
-  languages/                           per-language support (rust.py, go.py, scanner.py, base.py)
+  languages/                           per-language support (rust.py, go.py, python.py, scanner.py, base.py)
 explain-block/tests/                   python3 -m unittest discover -s tests -v
 explain-block/prompt.md                system prompt / output contract
 explain-block/glossary.json            {"rust": {"?": "…"}, "go": {"defer": "…"}}  (starts {})

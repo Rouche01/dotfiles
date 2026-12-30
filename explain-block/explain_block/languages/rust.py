@@ -11,6 +11,9 @@ KEYWORDS = frozenset(
     "unsafe use where while".split()
 )
 ROOT_MARKERS = ("Cargo.toml",)
+INLAY_HINTS = True
+INIT_OPTIONS = {"checkOnSave": False, "check": {"command": "off"}}
+LIVENESS_PROBE = False
 
 _RUST_ATTR = r"(?:#\[[^\]]*\]\s*)*"
 _RUST_PUB = r"(?:pub(?:\s*\([^)]*\))?\s+)?"

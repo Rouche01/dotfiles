@@ -58,15 +58,55 @@ const version = "1"
 '''
 
 
+PY_SRC = '''\
+import os
+from typing import (
+    Optional,
+    List,
+)
+
+CONST = 3
+
+
+def plain(a: int, items: List[str]) -> Optional[str]:
+    total = a + len(items)
+    return str(total)
+
+
+async def fetch(url: str) -> str:
+    return url
+
+
+@lru_cache(maxsize=8)
+def cached(key: str) -> str:
+    return key.upper()
+
+
+class Service:
+    """A service."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+    async def run(self, items: List[str]) -> None:
+        for item in items:
+            print(item)
+        return None
+'''
+
+
 class LanguageRegistryTests(unittest.TestCase):
     def test_suffix_mapping(self):
         self.assertEqual(languages.language_for_suffix(".rs"), "rust")
         self.assertEqual(languages.language_for_suffix(".go"), "go")
-        self.assertIsNone(languages.language_for_suffix(".py"))
+        self.assertEqual(languages.language_for_suffix(".py"), "python")
+        self.assertEqual(languages.language_for_suffix(".pyi"), "python")
+        self.assertIsNone(languages.language_for_suffix(".txt"))
 
     def test_root_markers(self):
         self.assertEqual(languages.get("rust").ROOT_MARKERS, ("Cargo.toml",))
         self.assertEqual(languages.get("go").ROOT_MARKERS, ("go.mod",))
+        self.assertIn("pyproject.toml", languages.get("python").ROOT_MARKERS)
 
 
 class RustParsingTests(unittest.TestCase):
@@ -135,6 +175,53 @@ class GoParsingTests(unittest.TestCase):
         imports = languages.get("go").collect_imports(self.text, self.depth_before)
         self.assertIn('import (\n\t"fmt"\n\t"os"\n)', imports)
         self.assertIn('import "strings"', imports)
+
+
+class PythonParsingTests(unittest.TestCase):
+    def setUp(self):
+        self.text = PY_SRC
+        self.lines = self.text.split("\n")
+        self.items = languages.get("python").find_items(self.text)
+
+    def _item(self, name):
+        return next(i for i in self.items if i.name == name)
+
+    def test_item_labels(self):
+        self.assertEqual(
+            sorted((i.kind, i.name) for i in self.items),
+            sorted(
+                [
+                    ("def", "plain"),
+                    ("def", "fetch"),
+                    ("def", "cached"),
+                    ("class", "Service"),
+                    ("def", "__init__"),
+                    ("def", "run"),
+                ]
+            ),
+        )
+
+    def test_decorator_included_in_start(self):
+        item = self._item("cached")
+        self.assertTrue(self.lines[item.start].strip().startswith("@lru_cache"))
+        self.assertTrue(self.lines[item.decl].strip().startswith("def cached"))
+
+    def test_indentation_end(self):
+        item = self._item("plain")
+        self.assertIn("return str(total)", self.lines[item.end])
+        self.assertNotIn("async def fetch", "\n".join(self.lines[item.start : item.end + 1]))
+
+    def test_innermost_resolves_method_inside_class(self):
+        row = next(i + 1 for i, l in enumerate(self.lines) if "print(item)" in l)
+        item = innermost(self.items, row)
+        self.assertIsNotNone(item)
+        self.assertEqual(item.name, "run")
+
+    def test_imports(self):
+        imports = languages.get("python").collect_imports(self.text)
+        self.assertIn("import os", imports)
+        self.assertIn("from typing import (\n    Optional,\n    List,\n)", imports)
+        self.assertNotIn("def plain", imports)
 
 
 if __name__ == "__main__":
