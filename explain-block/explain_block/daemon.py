@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from .lsp_client import LspClient, _await_ready, _await_shared_ready, _ready_failure_detail
-from .lsp_facts import _collect_facts, _initialize_lsp, build_fact_sheet
+from .lsp_facts import _collect_facts, _hover_candidates, _initialize_lsp, build_fact_sheet
 from .servers import lsp_command, use_lspmux
 
 # -- warm daemon: keeps the language server alive across invocations -------------
@@ -157,8 +157,14 @@ def _daemon_handle(client, opened, lang, req):
                 "start": {"line": start0, "character": 0},
                 "end": {"line": min(end0 + 1, len(lines) - 1), "character": 0},
             }
-            got_diags, got_hints = _await_shared_ready(client, uri, mark, rng)
-            if got_diags is None and not got_hints:
+            probe_positions = [
+                {"line": li, "character": col}
+                for _tok, li, col in _hover_candidates(lines, start0, end0, lang)
+            ]
+            got_diags, ready = _await_shared_ready(
+                client, uri, mark, rng, probe_positions=probe_positions
+            )
+            if not ready:
                 return {
                     "status": "unavailable",
                     "reason": "daemon: shared rust-analyzer did not answer (lspmux)",

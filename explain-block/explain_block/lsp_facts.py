@@ -242,8 +242,14 @@ def build_fact_sheet(lang, file_path, workdir, text, lines, start_line, end_line
                 "start": {"line": start0, "character": 0},
                 "end": {"line": min(end0 + 1, len(lines) - 1), "character": 0},
             }
-            diags, hints = _await_shared_ready(client, uri, 0, rng)
-            if diags is None and not hints:
+            probe_positions = [
+                {"line": li, "character": col}
+                for _tok, li, col in _hover_candidates(lines, start0, end0, lang)
+            ]
+            diags, ready = _await_shared_ready(
+                client, uri, 0, rng, probe_positions=probe_positions
+            )
+            if not ready:
                 return "unavailable", "shared rust-analyzer did not answer (lspmux)"
             return "ok", _collect_facts(client, uri, lines, start_line, end_line, lang, diags)
         diagnostics, info = _await_ready(client, uri, timeout_s=LSP_READY_TIMEOUT_S)

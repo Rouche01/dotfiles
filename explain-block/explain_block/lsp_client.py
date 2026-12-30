@@ -175,34 +175,62 @@ def _await_ready(client, uri, since_index=0, require_idle=True, timeout_s=LSP_RE
     }
 
 
-def _await_shared_ready(client, uri, since_index, range_, timeout_s=25.0):
-    """Readiness for an lspmux-shared rust-analyzer. lspmux suppresses didOpen when another
-    client (Zed) already has the file open, and rust-analyzer does not re-publish unchanged
-    diagnostics, so diagnostics may never arrive; accept a non-empty inlayHint answer as
-    readiness instead, and pick up diagnostics if they do show up. Returns (diags, hints)
-    where diags is None when no diagnostics notification was seen."""
+def _await_shared_ready(client, uri, since_index, range_, probe_positions=None, timeout_s=25.0):
+    """Readiness for an lspmux-shared server. lspmux suppresses didOpen when another client
+    (Zed) already has the file open and rust-analyzer does not re-publish unchanged
+    diagnostics, so diagnostics may never arrive. Accept any sign that the server has
+    answered for this document and is semantically ready:
+      - a publishDiagnostics notification since `since_index`
+      - a non-empty inlayHint answer for `range_`
+      - a non-null hover answer for one of `probe_positions` (works even when the selected
+        range produces no inlay hints at all)
+      - a non-empty documentSymbol answer when no probe positions are available
+    Returns (diagnostics | None, ready: bool); diagnostics is None when none was seen."""
     deadline = time.monotonic() + timeout_s
+    probes = list(probe_positions or [])[:3]
     while time.monotonic() < deadline:
         for n in reversed(client.notifications[since_index:]):
             if n.get("method") == "textDocument/publishDiagnostics":
                 p = n.get("params") or {}
                 if p.get("uri") == uri:
-                    return p.get("diagnostics") or [], []
+                    return p.get("diagnostics") or [], True
         try:
             res = client.request(
                 "textDocument/inlayHint",
                 {"textDocument": {"uri": uri}, "range": range_},
                 timeout=10,
             )
-            hints = res.get("result") or []
+            if res.get("result"):
+                return None, True
         except TimeoutError:
-            hints = []
-        if hints:
-            return None, hints
+            pass
+        if probes:
+            for pos in probes:
+                try:
+                    res = client.request(
+                        "textDocument/hover",
+                        {"textDocument": {"uri": uri}, "position": pos},
+                        timeout=10,
+                    )
+                except TimeoutError:
+                    continue
+                if res.get("result") is not None:
+                    return None, True
+        else:
+            try:
+                res = client.request(
+                    "textDocument/documentSymbol",
+                    {"textDocument": {"uri": uri}},
+                    timeout=10,
+                )
+                if res.get("result"):
+                    return None, True
+            except TimeoutError:
+                pass
         if client.proc.poll() is not None:
-            return None, []
+            return None, False
         time.sleep(0.35)
-    return None, []
+    return None, False
 
 
 def _ready_failure_detail(client, info):
