@@ -7,12 +7,16 @@ ZED_WORKTREE_ROOT into the task environment, so no arguments are needed in tasks
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -466,16 +470,19 @@ def symbol_matches(symbol: str, item_name: str) -> bool:
 
 
 def pick_workdir(file_path: Path, root: str | None, text_lang: str) -> str:
-    if root and Path(root).is_dir():
-        return root
+    """The language server must be rooted at a real project (Cargo.toml / go.mod).
+    ZED_WORKTREE_ROOT may be a monorepo folder with no manifest, where rust-analyzer fails
+    with FetchWorkspaceError and never publishes diagnostics."""
     marker = "Cargo.toml" if text_lang == "rust" else "go.mod"
     cur = file_path.parent
-    for _ in range(30):
+    for _ in range(40):
         if (cur / marker).is_file():
             return str(cur)
         if cur.parent == cur:
             break
         cur = cur.parent
+    if root and Path(root).is_dir():
+        return root
     return str(file_path.parent)
 
 
@@ -540,6 +547,673 @@ def run_model(user_message: str, workdir: str):
         print("no answer")
         return None, time.monotonic() - started
     return out, time.monotonic() - started
+
+
+# --------------------------------------------------------------------------- language server facts
+
+
+LSP_READY_TIMEOUT_S = 60
+
+RUST_KEYWORDS = frozenset(
+    "as async await break const continue crate dyn else enum extern false fn for if impl in "
+    "let loop match mod move mut pub ref return self Self static struct super trait true type "
+    "unsafe use where while".split()
+)
+GO_KEYWORDS = frozenset(
+    "break case chan const continue default defer else fallthrough for func go goto if import "
+    "interface map package range return select struct switch type var true false nil iota".split()
+)
+IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def find_rust_analyzer() -> str | None:
+    """Zed downloads its own rust-analyzer binary; the rustup proxy on PATH has no component
+    installed on this machine (`Unknown binary 'rust-analyzer'`), so prefer Zed's copy."""
+    found = []
+    for base in (
+        Path.home() / "Library/Application Support/Zed/languages/rust-analyzer",
+        Path.home() / ".local/share/zed/languages/rust-analyzer",
+    ):
+        if base.is_dir():
+            for p in base.iterdir():
+                if (
+                    p.name.startswith("rust-analyzer-")
+                    and not p.name.endswith(".metadata")
+                    and p.is_file()
+                    and os.access(p, os.X_OK)
+                ):
+                    found.append(p)
+    if found:
+        return str(sorted(found)[-1])
+    candidate = shutil.which("rust-analyzer")
+    if candidate:
+        try:
+            res = subprocess.run([candidate, "--version"], capture_output=True, text=True, timeout=5)
+            if res.returncode == 0:
+                return candidate
+        except Exception:
+            pass
+    return None
+
+
+def lsp_command(lang: str) -> str | None:
+    if lang == "rust":
+        return find_rust_analyzer()
+    if lang == "go":
+        gopls = shutil.which("gopls")
+        if gopls:
+            return gopls
+        for cand in (
+            Path.home() / "go/bin/gopls",
+            Path("/opt/homebrew/bin/gopls"),
+            Path("/usr/local/bin/gopls"),
+        ):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    return None
+
+
+class LspClient:
+    """Minimal JSON-RPC-over-stdio LSP client: initialize, hover, inlayHint, diagnostics."""
+
+    def __init__(self, cmd, cwd):
+        self.proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        self._lock = threading.Lock()
+        self._cond = threading.Condition()
+        self._next_id = 0
+        self._responses = {}
+        self.notifications = []
+        self.stderr_lines = []
+        threading.Thread(target=self._read_loop, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+
+    def _read_stderr(self):
+        try:
+            for line in self.proc.stderr:
+                self.stderr_lines.append(line.decode(errors="replace").rstrip())
+                if len(self.stderr_lines) > 20:
+                    del self.stderr_lines[:-20]
+        except Exception:
+            pass
+
+    def stderr_tail(self) -> str:
+        lines = [ln for ln in self.stderr_lines if ln.strip()]
+        return lines[-1][:200] if lines else ""
+
+    def _send(self, obj):
+        data = json.dumps(obj).encode()
+        with self._lock:
+            try:
+                self.proc.stdin.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+                self.proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
+    def _read_loop(self):
+        f = self.proc.stdout
+        while True:
+            headers = {}
+            while True:
+                line = f.readline()
+                if not line:
+                    return
+                line = line.decode(errors="replace")
+                if line in ("\r\n", "\n"):
+                    break
+                k, _, v = line.partition(":")
+                headers[k.strip().lower()] = v.strip()
+            try:
+                n = int(headers.get("content-length", "0"))
+            except ValueError:
+                return
+            body = f.read(n)
+            if not body:
+                return
+            try:
+                msg = json.loads(body)
+            except Exception:
+                continue
+            self._dispatch(msg)
+
+    def _dispatch(self, msg):
+        if msg.get("id") is not None and ("result" in msg or "error" in msg):
+            with self._cond:
+                self._responses[msg["id"]] = msg
+                self._cond.notify_all()
+        elif msg.get("id") is not None and "method" in msg:
+            # Server -> client request: answer so the server never stalls.
+            method = msg.get("method")
+            if method == "workspace/configuration":
+                items = ((msg.get("params") or {}).get("items")) or []
+                result = [None] * len(items)
+            elif method == "workspace/workspaceFolders":
+                result = []
+            else:
+                result = None
+            self._send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+        else:
+            self.notifications.append(msg)
+
+    def request(self, method, params, timeout=20):
+        with self._lock:
+            self._next_id += 1
+            rid = self._next_id
+        self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while rid not in self._responses:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(method)
+                self._cond.wait(remaining)
+            return self._responses.pop(rid)
+
+    def notify(self, method, params):
+        self._send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def close(self):
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=5)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+
+
+def _await_ready(client, uri, since_index=0, require_idle=True, timeout_s=LSP_READY_TIMEOUT_S):
+    """Wait for a publishDiagnostics notification for uri after `since_index` and, when
+    require_idle, for all $/progress work to finish (rust-analyzer's cache priming returns
+    partial hints: 0 -> 5 -> 0 -> 29). Returns (diagnostics | None, info)."""
+    started = time.monotonic()
+    deadline = started + timeout_s
+    diag = None
+    active = set()
+    while time.monotonic() < deadline:
+        diag = None
+        for n in reversed(client.notifications[since_index:]):
+            if n.get("method") == "textDocument/publishDiagnostics":
+                params = n.get("params") or {}
+                if params.get("uri") == uri:
+                    diag = params.get("diagnostics") or []
+                    break
+        active = set()
+        seen_progress = False
+        for n in client.notifications[since_index:]:
+            if n.get("method") == "$/progress":
+                p = n.get("params") or {}
+                tok = str(p.get("token"))
+                kind = (p.get("value") or {}).get("kind")
+                if kind == "begin":
+                    active.add(tok)
+                    seen_progress = True
+                elif kind == "end":
+                    active.discard(tok)
+        if diag is not None and (not require_idle or not seen_progress or not active):
+            if require_idle:
+                time.sleep(0.25)  # let the final computation land
+            return diag, {
+                "waited": time.monotonic() - started,
+                "active": [],
+                "diagnostics_seen": True,
+            }
+        if client.proc.poll() is not None:
+            return None, {
+                "exited": True,
+                "waited": time.monotonic() - started,
+                "diagnostics_seen": diag is not None,
+                "active": sorted(active),
+            }
+        time.sleep(0.1)
+    return None, {
+        "waited": time.monotonic() - started,
+        "diagnostics_seen": diag is not None,
+        "active": sorted(active),
+    }
+
+
+def _hover_text(result) -> str:
+    if not result:
+        return ""
+    contents = result.get("contents")
+    if isinstance(contents, dict):
+        md = contents.get("value") or ""
+    elif isinstance(contents, list):
+        parts = []
+        for c in contents:
+            if isinstance(c, str):
+                parts.append(c)
+            elif isinstance(c, dict):
+                parts.append(c.get("value") or "")
+        md = "\n".join(parts)
+    elif isinstance(contents, str):
+        md = contents
+    else:
+        return ""
+    lines = [ln.strip() for ln in md.splitlines()]
+    lines = [ln for ln in lines if ln and not ln.startswith("```") and ln != "---"]
+    return re.sub(r"\s+", " ", " ".join(lines)).strip()
+
+
+def _hint_label(label) -> str:
+    if isinstance(label, str):
+        return label
+    if isinstance(label, list):
+        out = []
+        for part in label:
+            if isinstance(part, dict):
+                out.append(str(part.get("value", "")))
+            else:
+                out.append(str(part))
+        return "".join(out)
+    return str(label or "")
+
+
+def _hint_name(lines, line_idx, col) -> str:
+    if line_idx >= len(lines):
+        return ""
+    prefix = lines[line_idx][:col]
+    m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", prefix)
+    if m:
+        return m.group(1)
+    return ""
+
+
+def _hover_candidates(lines, start0, end0, lang, limit=16):
+    """Pick up to `limit` distinctive identifiers in the range: calls/methods first,
+    then types, then the rest. Returns [(token, line_idx, col)]."""
+    keywords = RUST_KEYWORDS if lang == "rust" else GO_KEYWORDS
+    seen = {}
+    for idx in range(max(0, start0), min(len(lines) - 1, end0) + 1):
+        code = lines[idx]
+        cut = code.find("//")
+        if cut != -1:
+            code = code[:cut]
+        if not code.strip():
+            continue
+        for m in IDENT_RE.finditer(code):
+            tok = m.group(0)
+            if tok in keywords or len(tok) < 2 or tok in seen:
+                continue
+            after = code[m.end() :].lstrip()
+            before = code[: m.start()].rstrip()
+            if after.startswith("(") or before.endswith("."):
+                prio = 0
+            elif tok[0].isupper():
+                prio = 1
+            else:
+                prio = 2
+            seen[tok] = (prio, len(seen), idx, m.start())
+    ordered = sorted(seen.items(), key=lambda kv: (kv[1][0], kv[1][1]))
+    return [(tok, v[2], v[3]) for tok, v in ordered[:limit]]
+
+
+def _initialize_lsp(client, workdir):
+    client.request(
+        "initialize",
+        {
+            "processId": os.getpid(),
+            "rootUri": "file://" + workdir,
+            # We never need cargo check output; flycheck is slow and contends with Zed's
+            # own rust-analyzer for the cargo lock.
+            "initializationOptions": {"checkOnSave": False, "check": {"command": "off"}},
+            "capabilities": {
+                "window": {"workDoneProgress": True},
+                "textDocument": {
+                    "documentSymbol": {"hierarchicalDocumentSymbolSupport": True},
+                    "hover": {"contentFormat": ["markdown", "plaintext"]},
+                    "inlayHint": {},
+                    "publishDiagnostics": {},
+                },
+                "workspace": {"configuration": True, "workspaceFolders": True},
+            },
+            "workspaceFolders": [{"uri": "file://" + workdir, "name": Path(workdir).name}],
+        },
+        timeout=20,
+    )
+    client.notify("initialized", {})
+
+
+def _collect_facts(client, uri, lines, start_line, end_line, lang, diagnostics):
+    start0 = start_line - 1
+    end0 = end_line - 1
+    range_ = {
+        "start": {"line": max(0, start0), "character": 0},
+        "end": {"line": min(end0 + 1, len(lines) - 1), "character": 0},
+    }
+
+    raw_hints = []
+    if lang == "rust":
+        # Hints can still be empty just after priming; retry briefly before giving up.
+        retry_until = time.monotonic() + 3.0
+        while True:
+            try:
+                res = client.request(
+                    "textDocument/inlayHint",
+                    {"textDocument": {"uri": uri}, "range": range_},
+                    timeout=10,
+                )
+                raw_hints = res.get("result") or []
+            except TimeoutError:
+                raw_hints = []
+            if raw_hints or time.monotonic() >= retry_until:
+                break
+            time.sleep(0.3)
+
+    hints_out = []
+    for h in raw_hints:
+        lbl = _hint_label(h.get("label")).strip()
+        if not lbl:
+            continue
+        pos = h.get("position") or {}
+        li = pos.get("line", 0)
+        col = pos.get("character", 0)
+        name = _hint_name(lines, li, col)
+        if lbl.startswith(":"):
+            typ = lbl.lstrip(": ").strip()
+            if typ:
+                hints_out.append(f"{name}: {typ}" if name else typ)
+        elif lbl.endswith(":"):
+            continue  # parameter-name hint
+        elif name:
+            hints_out.append(f"{name}: {lbl}")
+        elif " " not in lbl:
+            hints_out.append(lbl)
+        # a nameless label with spaces (e.g. "fn main") is not a useful type hint
+    hints_out = list(dict.fromkeys(hints_out))[:30]
+
+    hovers_out = []
+    for tok, li, col in _hover_candidates(lines, start0, end0, lang):
+        try:
+            res = client.request(
+                "textDocument/hover",
+                {"textDocument": {"uri": uri}, "position": {"line": li, "character": col}},
+                timeout=10,
+            )
+        except TimeoutError:
+            continue
+        txt = _hover_text(res.get("result"))
+        if txt:
+            hovers_out.append(f"{tok} (line {li + 1}): {txt[:280]}")
+
+    diag_out = []
+    for d in diagnostics or []:
+        rng = d.get("range") or {}
+        dline = ((rng.get("start") or {}).get("line", -1)) + 1
+        if dline < start_line or dline > end_line:
+            continue
+        sev = {1: "error", 2: "warning", 3: "info", 4: "hint"}.get(
+            d.get("severity"), "diagnostic"
+        )
+        msg = " ".join(str(d.get("message", "")).split())[:240]
+        diag_out.append(f"{sev} at line {dline}: {msg}")
+
+    sections = []
+    if hints_out:
+        sections.append("Inferred types (inlay hints):")
+        sections.extend(f"  {x}" for x in hints_out)
+    if hovers_out:
+        sections.append("Symbols (hover):")
+        sections.extend(f"  {x}" for x in hovers_out[:16])
+    if diag_out:
+        sections.append("Diagnostics:")
+        sections.extend(f"  {x}" for x in diag_out)
+    else:
+        sections.append("Diagnostics: none")
+    return "\n".join(sections)
+
+
+def _ready_failure_detail(client, info):
+    parts = [f"waited {info.get('waited', 0):.1f}s"]
+    if info.get("exited"):
+        parts.append("server exited")
+    parts.append("diagnostics seen" if info.get("diagnostics_seen") else "no diagnostics")
+    if info.get("active"):
+        parts.append("active progress: " + ", ".join(info["active"][:3]))
+    tail = client.stderr_tail()
+    if tail:
+        parts.append("stderr: " + tail)
+    return "; ".join(parts)
+
+
+def build_fact_sheet(lang, file_path, workdir, text, lines, start_line, end_line):
+    """One-shot path: spawn a fresh language server, wait for readiness, collect facts.
+    Returns (status, text): 'ok' with facts (possibly empty) or 'unavailable' with reason."""
+    cmd = lsp_command(lang)
+    if not cmd:
+        return "unavailable", f"no language server found for {lang}"
+    uri = "file://" + str(file_path)
+    try:
+        client = LspClient([cmd], workdir)
+    except OSError as exc:
+        return "unavailable", f"cannot start language server: {exc}"
+    try:
+        _initialize_lsp(client, workdir)
+        client.notify(
+            "textDocument/didOpen",
+            {"textDocument": {"uri": uri, "languageId": lang, "version": 1, "text": text}},
+        )
+        diagnostics, info = _await_ready(client, uri, timeout_s=LSP_READY_TIMEOUT_S)
+        if diagnostics is None:
+            return (
+                "unavailable",
+                f"language server did not become ready ({_ready_failure_detail(client, info)})",
+            )
+        return "ok", _collect_facts(client, uri, lines, start_line, end_line, lang, diagnostics)
+    except TimeoutError as exc:
+        return "unavailable", f"language server timed out ({exc})"
+    finally:
+        client.close()
+
+
+# -- warm daemon: keeps the language server alive across invocations -------------
+
+
+DAEMON_IDLE_S = 1800
+
+
+def _daemon_socket(lang, workdir):
+    key = hashlib.sha1((lang + "|" + workdir).encode()).hexdigest()[:12]
+    return Path(tempfile.gettempdir()) / f"explain-block-{os.getuid()}" / f"{lang}-{key}.sock"
+
+
+def _socket_connect(sp, timeout_s=0.5):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout_s)
+    try:
+        s.connect(str(sp))
+        return s
+    except OSError:
+        try:
+            s.close()
+        except Exception:
+            pass
+        return None
+
+
+def _spawn_daemon(lang, workdir):
+    try:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--lsp-daemon", lang, workdir],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except Exception:
+        pass
+
+
+def get_fact_sheet(lang, file_path, workdir, text, lines, start_line, end_line):
+    """Ask the warm daemon (starting it if needed). Falls back to a one-shot language
+    server only when the daemon cannot be reached at all."""
+    sp = _daemon_socket(lang, workdir)
+    sock = _socket_connect(sp)
+    if sock is None:
+        _spawn_daemon(lang, workdir)
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and sock is None:
+            time.sleep(0.12)
+            sock = _socket_connect(sp)
+    if sock is None:
+        return build_fact_sheet(lang, file_path, workdir, text, lines, start_line, end_line)
+    try:
+        sock.settimeout(120)
+        payload = {
+            "file": str(file_path),
+            "text": text,
+            "start": start_line,
+            "end": end_line,
+        }
+        sock.sendall((json.dumps(payload) + "\n").encode())
+        data = b""
+        while b"\n" not in data:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        line = data.split(b"\n", 1)[0]
+        if not line:
+            return build_fact_sheet(lang, file_path, workdir, text, lines, start_line, end_line)
+        resp = json.loads(line.decode())
+        return resp.get("status", "unavailable"), resp.get("text") or resp.get("reason") or ""
+    except Exception:
+        return build_fact_sheet(lang, file_path, workdir, text, lines, start_line, end_line)
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def _daemon_handle(client, opened, lang, req):
+    file_str = req["file"]
+    uri = "file://" + file_str
+    text = req["text"]
+    h = hashlib.sha1(text.encode()).hexdigest()
+    entry = opened.get(uri)
+    if entry is not None and entry[0] != h:
+        client.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+        entry = None
+    if entry is None:
+        mark = len(client.notifications)
+        client.notify(
+            "textDocument/didOpen",
+            {"textDocument": {"uri": uri, "languageId": lang, "version": 1, "text": text}},
+        )
+        # Mark the doc open immediately: a retry after a timeout must not send a second
+        # didOpen (rust-analyzer logs "duplicate DidOpenTextDocument" and then never
+        # publishes diagnostics for it).
+        opened[uri] = (h, mark, None)
+        diags = None
+    else:
+        _, mark, diags = entry
+    if diags is None:
+        diags, info = _await_ready(
+            client, uri, since_index=mark, require_idle=False, timeout_s=30
+        )
+        if diags is None:
+            return {
+                "status": "unavailable",
+                "reason": f"daemon: no diagnostics after didOpen ({_ready_failure_detail(client, info)})",
+            }
+        opened[uri] = (h, mark, diags)
+    lines = text.split("\n")
+    facts = _collect_facts(client, uri, lines, req["start"], req["end"], lang, diags)
+    return {"status": "ok", "text": facts}
+
+
+def _daemon_main(lang, workdir):
+    cmd = lsp_command(lang)
+    if not cmd:
+        return 1
+    sp = _daemon_socket(lang, workdir)
+    try:
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        if sp.exists():
+            sp.unlink()
+    except OSError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(str(sp))
+        srv.listen(4)
+    except OSError:
+        return 1
+    srv.settimeout(60)
+    try:
+        client = LspClient([cmd], workdir)
+        _initialize_lsp(client, workdir)
+    except Exception:
+        try:
+            srv.close()
+        except Exception:
+            pass
+        return 1
+    opened = {}
+    idle = 0
+    try:
+        while idle < (DAEMON_IDLE_S // 60):
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                idle += 1
+                continue
+            idle = 0
+            try:
+                conn.settimeout(180)
+                data = b""
+                while b"\n" not in data:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                line = data.split(b"\n", 1)[0]
+                if not line:
+                    conn.close()
+                    continue
+                req = json.loads(line.decode())
+                resp = _daemon_handle(client, opened, lang, req)
+                conn.sendall((json.dumps(resp) + "\n").encode())
+            except Exception as exc:
+                try:
+                    conn.sendall(
+                        (
+                            json.dumps(
+                                {"status": "unavailable", "reason": f"daemon error: {exc}"}
+                            )
+                            + "\n"
+                        ).encode()
+                    )
+                except Exception:
+                    pass
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+        try:
+            srv.close()
+        except Exception:
+            pass
+        try:
+            sp.unlink()
+        except OSError:
+            pass
+    return 0
 
 
 # --------------------------------------------------------------------------- rendering
@@ -727,10 +1401,48 @@ def render_header(name: str, shown: str, start_line: int, end_line: int, elapsed
     return name + meta
 
 
+class Spinner:
+    """One-line progress indicator on stdout while waiting (tty only; off when piped or
+    NO_SPINNER is set). Erases its line before real output is printed."""
+
+    def __init__(self):
+        self.enabled = sys.stdout.isatty() and not os.environ.get("NO_SPINNER")
+        self.label = ""
+        self.started = time.monotonic()
+        self._stop = threading.Event()
+        self._thread = None
+
+    def set(self, label: str):
+        self.label = label
+        if self.enabled and self._thread is None:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+    def _run(self):
+        frames = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+        i = 0
+        while not self._stop.wait(0.12):
+            elapsed = int(time.monotonic() - self.started)
+            sys.stdout.write(f"\r\x1b[K{frames[i % len(frames)]} {self.label} ({elapsed}s)")
+            sys.stdout.flush()
+            i += 1
+
+    def stop(self):
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join(timeout=1)
+            self._thread = None
+            sys.stdout.write("\r\x1b[K")
+            sys.stdout.flush()
+
+
 # --------------------------------------------------------------------------- main
 
 
 def main(argv=None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if len(raw) >= 3 and raw[0] == "--lsp-daemon":
+        return _daemon_main(raw[1], raw[2])
     env = os.environ
     p = argparse.ArgumentParser(add_help=True)
     p.add_argument("--file")
@@ -749,7 +1461,7 @@ def main(argv=None) -> int:
     if not file_arg:
         print("no active file")
         return 1
-    file_path = Path(file_arg).expanduser()
+    file_path = Path(file_arg).expanduser().resolve()
     suffix = file_path.suffix.lower()
     lang = {".rs": "rust", ".go": "go"}.get(suffix)
     if not lang:
@@ -831,6 +1543,17 @@ def main(argv=None) -> int:
 
     imports = collect_imports(text, lang, depth_before)
     glossary = glossary_lines(lang, unit_text)
+    workdir = pick_workdir(file_path, root, lang)
+
+    spinner = Spinner()
+    spinner.set("reading types from the language server")
+    fs_status, fs_text = get_fact_sheet(
+        lang, file_path, workdir, text, lines, start_line, end_line
+    )
+    if fs_status != "ok":
+        spinner.stop()
+        print(f"language server unavailable: {fs_text} — not explaining")
+        return 1
 
     fence = fence_for(unit_text)
     parts = [f"Language: {lang}", f"File: {file_path}", instruction, ""]
@@ -844,6 +1567,8 @@ def main(argv=None) -> int:
         ]
     if glossary:
         parts += ["Glossary:"] + glossary + [""]
+    if fs_text.strip():
+        parts += ["Fact sheet (from the language server):", fs_text, ""]
     parts += [
         f"Code (lines {start_line}-{end_line}):",
         f"{fence}{lang}",
@@ -861,8 +1586,9 @@ def main(argv=None) -> int:
         ]
     user_message = "\n".join(parts)
 
-    workdir = pick_workdir(file_path, root, lang)
+    spinner.set("asking the model")
     out, elapsed = run_model(user_message, workdir)
+    spinner.stop()
     if out is None:
         return 1
 

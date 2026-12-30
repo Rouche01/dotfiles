@@ -14,6 +14,56 @@ plain-language gist, so unfamiliar Rust or Go code stops being a black box.
   coloured yellow, and word-wrap to the terminal width with hanging indents. Set
   `NO_COLOR=1` to disable colours (wrapping stays).
 
+### Language-server fact sheet (v1)
+
+Before calling the model the script spawns the language server for the file's language
+and builds a `Fact sheet (from the language server)` section for the range:
+
+- **Rust** → rust-analyzer: `textDocument/inlayHint` (inferred types for bindings and
+  call arguments) + `textDocument/hover` on up to 16 identifiers (calls/methods first,
+  then types) + `publishDiagnostics` for the range.
+- **Go** → gopls: hover + diagnostics (gopls returns no inlay hints, so no types list).
+
+Workdir: the language server is rooted at the **nearest `Cargo.toml` / `go.mod` walking up from
+the file** — not at `ZED_WORKTREE_ROOT`. A monorepo worktree root may have
+no manifest there; rust-analyzer then fails with `FetchWorkspaceError` and never publishes
+diagnostics. `ZED_WORKTREE_ROOT` is only a fallback when no manifest is found.
+
+Requirements: rust-analyzer is taken from Zed's download
+(`~/Library/Application Support/Zed/languages/rust-analyzer/rust-analyzer-*`, newest first)
+because the rustup proxy on PATH has no component installed; fallback is a `rust-analyzer`
+on PATH that answers `--version`. gopls comes from PATH / `~/go/bin/gopls`.
+
+Readiness: after `textDocument/didOpen` the client waits until diagnostics for the file
+arrive **and** all `$/progress` work is idle (rust-analyzer primes its cache; fetching hints
+during priming returns partial results — observed 0 → 5 → 0 → 29). Typical cold start:
+~5 s Rust, ~1–2 s Go; the fact sheet adds that to the model call.
+
+**Warm daemon (latency fix).** Starting rust-analyzer per call costs ~5 s cold and much
+more while Zed's own rust-analyzer is busy, so the script keeps one language server alive
+in a detached background daemon per (language, workdir):
+
+- Socket: `$TMPDIR/explain-block-<uid>/<lang>-<hash(workdir)>.sock`; the first call spawns
+  the daemon, later calls reuse it. Responses include the facts cache keyed by file text,
+  so re-asking the same block is instant and editing the file triggers didClose/didOpen
+  plus a fresh diagnostics wait.
+- The daemon disables rust-analyzer's flycheck (`initializationOptions: {checkOnSave:
+  false, check: {command: "off"}}`) — cargo check is slow and contends for the cargo lock.
+  The daemon exits on its own after 30 min idle. A doc is marked open as soon as didOpen is
+  sent, so a retry after a timeout waits again instead of sending a second didOpen
+  (rust-analyzer logs `duplicate DidOpenTextDocument` and then never publishes diagnostics).
+- If the daemon can't be reached at all, the script falls back to a one-shot server.
+
+If no server answers (missing binary, server crash, 60 s timeout) the script prints
+`language server unavailable: <reason> — not explaining`, with details (waited time,
+whether diagnostics arrived, active progress tokens, server stderr tail), and exits 1 —
+it does not fall back to a model-only answer. Typical warm call: ~0.1 s facts + the model
+call (~3–7 s); first call for a project pays the rust-analyzer load once.
+
+Progress: while waiting, the terminal shows a one-line spinner
+(`⠋ reading types from the language server (3s)`, then `⠋ asking the model (2s)`), erased
+before the result is printed. Only when stdout is a TTY; `NO_SPINNER=1` disables it.
+
 ### Resolution order (what gets explained)
 
 1. **Selection present** (`ZED_SELECTED_TEXT` non-empty after strip) → explain the exact
