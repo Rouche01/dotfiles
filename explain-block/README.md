@@ -60,14 +60,22 @@ whether diagnostics arrived, active progress tokens, server stderr tail), and ex
 it does not fall back to a model-only answer. Typical warm call: ~0.1 s facts + the model
 call (~3–7 s); first call for a project pays the rust-analyzer load once.
 
-### Shared rust-analyzer via lspmux (opt-in)
+### Sharing the language server with Zed (opt-in)
 
-Set `EXPLAIN_BLOCK_USE_LSPMUX=1` to route Rust through **lspmux** (formerly
-`ra-multiplex`), a proxy that lets several LSP clients share one language-server instance
-per workspace — so `explain-block` and Zed talk to the *same* rust-analyzer instead of
-two. If the env var is unset, or lspmux is missing / its server is not running, the tool
-falls back to the direct rust-analyzer path above (daemon socket key includes the mode,
-so `direct` and `lspmux` daemons do not collide).
+Set `EXPLAIN_BLOCK_USE_LSPMUX=1` (already in `zed/tasks.json` `env`) to share the
+language server with Zed instead of spawning a private one:
+
+- **Rust** — routed through **lspmux** (formerly `ra-multiplex`), a proxy that lets
+  several LSP clients share one rust-analyzer instance per workspace.
+- **Go** — uses gopls' own daemon mode, `gopls -remote=auto` on both sides; one shared
+  gopls daemon, and each client gets its own gopls session (documents and diagnostics
+  behave normally). No third-party tool needed. If gopls lacks `-remote`, it falls back
+  to a private gopls.
+
+If the env var is unset, or lspmux is missing / its server is not running (Rust) or gopls
+has no `-remote` (Go), the tool falls back to the direct server path above. The daemon
+socket key includes the full server command, so `direct`, `lspmux` and `gopls -remote`
+daemons never collide.
 
 Setup (already done on this machine):
 
@@ -90,8 +98,14 @@ lspmux behaviour to know: when another client (Zed) already has a file open, lsp
 suppresses our `didOpen`; and rust-analyzer does not republish unchanged diagnostics. So in
 lspmux mode the daemon sends a full-text `didChange` after `didOpen` and treats a
 non-empty `inlayHint` answer as readiness; the `Diagnostics:` section is omitted when no
-diagnostics notification was seen (rather than claiming "none"). Measured: shared call
-~3.9 s total (3.3 s model), attach to Zed's instance, no new rust-analyzer process.
+diagnostics notification was seen (rather than claiming "none"). Measured: shared Rust
+call ~3.9 s total (3.3 s model), attach to Zed's instance, no new rust-analyzer process.
+
+Go setup (already done on this machine): Zed `lsp.gopls.binary` = `~/go/bin/gopls` with
+args `["-remote=auto"]`; explain-block runs the same `gopls -remote=auto`. The daemon
+socket lives in `$TMPDIR` (`gopls-<hash>-daemon.<user>`), and Zed's GUI env and the task
+shell share the same `TMPDIR`, so they find the same daemon. Measured: shared Go call
+~4.3 s total (3.0 s model), one daemon, sessions listed by `gopls remote sessions`.
 
 Progress: while waiting, the terminal shows a one-line spinner
 (`⠋ reading types from the language server (3s)`, then `⠋ asking the model (2s)`), erased

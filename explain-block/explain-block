@@ -611,16 +611,21 @@ def find_lspmux() -> str | None:
     return None
 
 
-def use_lspmux() -> bool:
-    """Opt-in: EXPLAIN_BLOCK_USE_LSPMUX=1 routes rust-analyzer through the shared lspmux
-    server (only when lspmux is installed and its server is reachable) so Zed and this
-    tool share one rust-analyzer instance. Otherwise the tool spawns its own directly."""
-    if os.environ.get("EXPLAIN_BLOCK_USE_LSPMUX", "").strip().lower() not in (
+def shared_ls_enabled() -> bool:
+    """EXPLAIN_BLOCK_USE_LSPMUX=1 turns on sharing the language server with Zed where
+    possible: lspmux for Rust (shared rust-analyzer) and gopls' own daemon for Go
+    (`gopls -remote=auto`). Without it, the tool spawns a private language server."""
+    return os.environ.get("EXPLAIN_BLOCK_USE_LSPMUX", "").strip().lower() in (
         "1",
         "true",
         "yes",
         "on",
-    ):
+    )
+
+
+def use_lspmux() -> bool:
+    """Rust: lspmux is installed and its server is reachable."""
+    if not shared_ls_enabled():
         return False
     exe = find_lspmux()
     if not exe:
@@ -632,8 +637,32 @@ def use_lspmux() -> bool:
         return False
 
 
+_gopls_remote_ok = None
+
+
+def gopls_supports_remote() -> bool:
+    """gopls has the -remote daemon flag (checked once via `gopls help`)."""
+    global _gopls_remote_ok
+    if _gopls_remote_ok is None:
+        try:
+            res = subprocess.run(["gopls", "help"], capture_output=True, text=True, timeout=10)
+            _gopls_remote_ok = "-remote" in (res.stdout + res.stderr)
+        except Exception:
+            _gopls_remote_ok = False
+    return _gopls_remote_ok
+
+
+_lsp_cmd_cache = {}
+
+
 def lsp_command(lang: str):
-    """Argv list for the language server process, or None."""
+    """Argv list for the language server process, or None (cached per process)."""
+    if lang not in _lsp_cmd_cache:
+        _lsp_cmd_cache[lang] = _lsp_command(lang)
+    return _lsp_cmd_cache[lang]
+
+
+def _lsp_command(lang: str):
     if lang == "rust":
         ra = find_rust_analyzer()
         if not ra:
@@ -659,7 +688,14 @@ def lsp_command(lang: str):
                 if cand.is_file() and os.access(cand, os.X_OK):
                     gopls = str(cand)
                     break
-        return [gopls] if gopls else None
+        if not gopls:
+            return None
+        if shared_ls_enabled() and gopls_supports_remote():
+            # gopls has its own daemon mode: `-remote=auto` connects to a shared gopls
+            # server (starting it if needed). Each client gets its own session, so
+            # documents and diagnostics behave normally (no lspmux-style suppression).
+            return [gopls, "-remote=auto"]
+        return [gopls]
     return None
 
 
@@ -1081,7 +1117,7 @@ def build_fact_sheet(lang, file_path, workdir, text, lines, start_line, end_line
             "textDocument/didOpen",
             {"textDocument": {"uri": uri, "languageId": lang, "version": 1, "text": text}},
         )
-        if use_lspmux():
+        if lang == "rust" and use_lspmux():
             client.notify(
                 "textDocument/didChange",
                 {
@@ -1116,8 +1152,11 @@ DAEMON_IDLE_S = 1800
 
 
 def _daemon_socket(lang, workdir):
-    mode = "lspmux" if use_lspmux() else "direct"
-    key = hashlib.sha1((lang + "|" + workdir + "|" + mode).encode()).hexdigest()[:12]
+    # Include the full language-server command in the key: direct vs lspmux vs
+    # `gopls -remote=auto` must not collide (switching EXPLAIN_BLOCK_USE_LSPMUX changes
+    # the command and therefore the socket).
+    cmd = lsp_command(lang) or []
+    key = hashlib.sha1((lang + "|" + workdir + "|" + "|".join(cmd)).encode()).hexdigest()[:12]
     return Path(tempfile.gettempdir()) / f"explain-block-{os.getuid()}" / f"{lang}-{key}.sock"
 
 
@@ -1201,7 +1240,9 @@ def _daemon_handle(client, opened, lang, req):
         client.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
         entry = None
     lines = text.split("\n")
-    shared = use_lspmux()
+    # lspmux-only behaviour (Rust): suppressed didOpen when another client has the file
+    # open, no republished diagnostics. gopls daemon sessions handle this normally.
+    shared = lang == "rust" and use_lspmux()
     if entry is None:
         mark = len(client.notifications)
         client.notify(

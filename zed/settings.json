@@ -38,6 +38,12 @@
           "/Users/richardemate/.local/bin/zed-rust-analyzer"
         ]
       }
+    },
+    "gopls": {
+      "binary": {
+        "path": "/Users/richardemate/go/bin/gopls",
+        "arguments": ["-remote=auto"]
+      }
     }
   },
   "base_keymap": "Cursor",
