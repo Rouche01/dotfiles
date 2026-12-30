@@ -130,11 +130,25 @@ exits 1 — this catches a stale or unsaved buffer.
 ## Files
 
 ```
-explain-block/explain-block   the script (Python 3, stdlib only)
-explain-block/prompt.md       system prompt / output contract
-explain-block/glossary.json   {"rust": {"?": "…"}, "go": {"defer": "…"}}  (starts {})
-explain-block/README.md       this file
+explain-block/explain-block            entry shim (the command; ~10 lines)
+explain-block/explain_block/           the package (Python 3, stdlib only)
+  cli.py                               main(), args/env, target resolution, prompt assembly
+  model.py                             pi -p call, node/pi discovery
+  render.py                            ANSI styling, word-wrap, spinner
+  servers.py                           language-server discovery + shared-server commands
+  lsp_client.py                        LspClient + readiness waits
+  lsp_facts.py                         hover/inlay-hint/diagnostics fact sheet
+  daemon.py                            warm LSP daemon (unix socket)
+  languages/                           per-language support (rust.py, go.py, scanner.py, base.py)
+explain-block/tests/                   python3 -m unittest discover -s tests -v
+explain-block/prompt.md                system prompt / output contract
+explain-block/glossary.json            {"rust": {"?": "…"}, "go": {"defer": "…"}}  (starts {})
+explain-block/README.md                this file
 ```
+
+The command name is hyphenated (`explain-block`, what PATH and `tasks.json` call) while
+the Python package is `explain_block` (Python identifiers can't contain hyphens) — the shim
+is the single place the two meet.
 
 ## Wiring into Zed (already done)
 
