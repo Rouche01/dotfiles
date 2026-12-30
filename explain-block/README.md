@@ -8,7 +8,11 @@ plain-language gist, so unfamiliar Rust or Go code stops being a black box.
 - Runs as a Zed task: `alt-shift-e` (or **task: spawn** → "explain block").
 - Zed exports `ZED_FILE`, `ZED_ROW`, `ZED_SYMBOL`, `ZED_SELECTED_TEXT`, `ZED_WORKTREE_ROOT`
   into the task environment; the script reads those (or explicit flags for testing).
-- Prints the gist in the terminal panel (dark header line + the model's text verbatim).
+- Prints the gist in the terminal panel, rendered for readability: coloured header
+  (`selection` / item name / `line`), accent `Not obvious:` / `Types:` headings, a coloured
+  bullet marker, inline `code` spans coloured cyan (backticks removed), `guess:` bullets
+  coloured yellow, and word-wrap to the terminal width with hanging indents. Set
+  `NO_COLOR=1` to disable colours (wrapping stays).
 
 ### Resolution order (what gets explained)
 
