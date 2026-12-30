@@ -1,1 +1,8 @@
-[]
+[
+  {
+    "context": "Workspace",
+    "bindings": {
+      "alt-shift-e": ["task::Spawn", { "task_name": "explain block", "reveal_target": "dock" }]
+    }
+  }
+]

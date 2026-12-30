@@ -1,0 +1,692 @@
+#!/usr/bin/env python3
+"""Explain the code under the cursor (or the current selection) in plain language.
+
+Runs as a Zed task: Zed exports ZED_FILE / ZED_ROW / ZED_SYMBOL / ZED_SELECTED_TEXT /
+ZED_WORKTREE_ROOT into the task environment, so no arguments are needed in tasks.json.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROMPT_PATH = SCRIPT_DIR / "prompt.md"
+GLOSSARY_PATH = SCRIPT_DIR / "glossary.json"
+
+TIMEOUT_S = 90
+MODEL_PROVIDER = "openrouter"
+MODEL_ID = "deepseek/deepseek-v4.1-flash-1214"
+
+# pi 1.11.0 needs Node >= 22 (it imports `enableCompileCache` from node:module). Zed tasks
+# run in a login shell where nvm may resolve `node` to an older version (v20 on this
+# machine), so the script picks a suitable node for the pi subprocess itself.
+MIN_NODE = (22, 0, 0)
+
+
+def _node_version(node_path: str):
+    try:
+        out = subprocess.run(
+            [node_path, "--version"], capture_output=True, text=True, timeout=5
+        ).stdout
+    except Exception:
+        return None
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", out.strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def find_node() -> str | None:
+    """Highest Node >= MIN_NODE we can find on this machine, or None."""
+    candidates = {}
+    nvm_root = Path(os.environ.get("NVM_DIR", str(Path.home() / ".nvm"))) / "versions" / "node"
+    if nvm_root.is_dir():
+        for d in nvm_root.iterdir():
+            m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", d.name)
+            node = d / "bin" / "node"
+            if m and node.is_file() and os.access(node, os.X_OK):
+                candidates[tuple(int(x) for x in m.groups())] = str(node)
+    for p in (
+        Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share")))
+        / "pi-node"
+        / "current"
+        / "bin"
+        / "node",
+        Path("/opt/homebrew/bin/node"),
+        Path("/usr/local/bin/node"),
+        Path(shutil.which("node") or "/nonexistent"),
+    ):
+        if p.is_file() and os.access(p, os.X_OK):
+            v = _node_version(str(p))
+            if v:
+                candidates.setdefault(v, str(p))
+    ok = [(v, p) for v, p in candidates.items() if v >= MIN_NODE]
+    return max(ok)[1] if ok else None
+
+
+def resolve_pi() -> str | None:
+    for p in (
+        shutil.which("pi"),
+        str(Path.home() / ".local/bin/pi"),
+        str(Path.home() / ".pi/agent/bin/pi"),
+    ):
+        if p and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+class Item:
+    __slots__ = ("kind", "name", "start", "decl", "end")
+
+    def __init__(self, kind: str, name: str, start: int, decl: int, end: int):
+        self.kind = kind      # e.g. "fn", "struct", "impl", "func"
+        self.name = name
+        self.start = start    # 0-based first line, including preceding docs/attributes
+        self.decl = decl      # 0-based line of the declaration itself
+        self.end = end        # 0-based last line of the item
+
+    @property
+    def label(self) -> str:
+        return f"{self.kind} {self.name}".strip()
+
+
+# --------------------------------------------------------------------------- scanners
+
+
+def _raw_string_end(text: str, i: int):
+    """If a Rust raw string starts at i (r"...", r#"..."#, br#"..."#, ...), return end index."""
+    n = len(text)
+    j = i
+    if j < n and text[j] == "b":
+        j += 1
+    if j >= n or text[j] != "r":
+        return None
+    j += 1
+    hashes = 0
+    while j < n and text[j] == "#":
+        hashes += 1
+        j += 1
+    if j >= n or text[j] != '"':
+        return None
+    term = '"' + "#" * hashes
+    end = text.find(term, j + 1)
+    if end == -1:
+        return None
+    return end + len(term)
+
+
+def scan_structure(text: str):
+    """Brace depth per line, ignoring braces inside comments and string/char literals."""
+    lines = text.split("\n")
+    n_lines = len(lines)
+    depth_before = [0] * n_lines
+    depth_after = [0] * n_lines
+    opens = [False] * n_lines
+
+    depth = 0
+    line = 0
+    i = 0
+    n = len(text)
+
+    def newline():
+        nonlocal line
+        if line < n_lines:
+            depth_after[line] = depth
+        line += 1
+        if line < n_lines:
+            depth_before[line] = depth
+
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            newline()
+            i += 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if c == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            bd = 1
+            while i < n and bd > 0:
+                if text.startswith("/*", i):
+                    bd += 1
+                    i += 2
+                elif text.startswith("*/", i):
+                    bd -= 1
+                    i += 2
+                elif text[i] == "\n":
+                    newline()
+                    i += 1
+                else:
+                    i += 1
+            continue
+        if c in ("r", "b"):
+            prev = text[i - 1] if i > 0 else ""
+            if not (prev.isalnum() or prev == "_"):
+                end = _raw_string_end(text, i)
+                if end is not None:
+                    while i < end:
+                        if text[i] == "\n":
+                            newline()
+                        i += 1
+                    continue
+        if c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                if text[i] == "\\":
+                    i += 1
+                    if i < n and text[i] == "\n":
+                        newline()
+                    i += 1
+                elif text[i] == "\n":
+                    newline()
+                    i += 1
+                else:
+                    i += 1
+            i += 1
+            continue
+        if c == "`":  # Go raw string
+            i += 1
+            while i < n and text[i] != "`":
+                if text[i] == "\n":
+                    newline()
+                i += 1
+            i += 1
+            continue
+        if c == "'":  # char literal vs Rust lifetime
+            if i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\\":
+                i += 3
+                continue
+            if i + 3 < n and text[i + 1] == "\\" and text[i + 3] == "'":
+                i += 4
+                continue
+            j = text.find("'", i + 1)
+            if j != -1 and j - i <= 12 and "\n" not in text[i:j]:
+                i = j + 1
+                continue
+            i += 1
+            continue
+        if c == "{":
+            depth += 1
+            opens[line] = True
+            i += 1
+            continue
+        if c == "}":
+            depth -= 1
+            i += 1
+            continue
+        i += 1
+
+    if line < n_lines:
+        depth_after[line] = depth
+    return depth_before, depth_after, opens
+
+
+# --------------------------------------------------------------------------- item regexes
+
+_RUST_ATTR = r"(?:#\[[^\]]*\]\s*)*"
+_RUST_PUB = r"(?:pub(?:\s*\([^)]*\))?\s+)?"
+_RUST_MODS = r"(?:(?:default|const|async|unsafe|extern(?:\s+\"[^\"]*\")?)\s+)*"
+
+RUST_FN_RE = re.compile(
+    r"^\s*" + _RUST_ATTR + _RUST_PUB + _RUST_MODS + r"fn\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+RUST_AGG_RE = re.compile(
+    r"^\s*" + _RUST_ATTR + _RUST_PUB + r"(?:struct|enum|trait|union)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+RUST_IMPL_RE = re.compile(r"^\s*" + _RUST_ATTR + r"(?:(?:unsafe|default)\s+)*impl\b(.*)$")
+RUST_TYPE_RE = re.compile(
+    r"^\s*" + _RUST_ATTR + _RUST_PUB + r"type\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+RUST_CONST_RE = re.compile(
+    r"^\s*" + _RUST_ATTR + _RUST_PUB + r"const\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+RUST_STATIC_RE = re.compile(
+    r"^\s*" + _RUST_ATTR + _RUST_PUB + r"static\s+(?:mut\s+)?([A-Za-z_][A-Za-z0-9_]*)"
+)
+RUST_MOD_RE = re.compile(
+    r"^\s*" + _RUST_ATTR + _RUST_PUB + r"mod\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+
+GO_FUNC_RE = re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)")
+GO_TYPE_RE = re.compile(r"^\s*type\s+([A-Za-z_][A-Za-z0-9_]*)")
+GO_VAR_CONST_RE = re.compile(r"^\s*(?:var|const)\s+([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _strip_leading_generics(s: str) -> str:
+    s = s.lstrip()
+    if not s.startswith("<"):
+        return s
+    depth = 0
+    for idx, ch in enumerate(s):
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+            if depth == 0:
+                return s[idx + 1 :].lstrip()
+    return s
+
+
+def _rust_impl_name(line: str):
+    m = RUST_IMPL_RE.match(line)
+    if not m:
+        return None
+    rest = _strip_leading_generics(m.group(1))
+    if " for " in f" {rest} ":
+        _, _, after = f" {rest} ".partition(" for ")
+        target = after
+        # the part after `for` may itself carry a trailing `where ... {`
+        target = target.split(" where ")[0].split("{")[0].strip()
+    else:
+        rest = rest.split(" where ")[0].split("{")[0].split("(")[0].strip()
+        target = rest
+    target = re.sub(r"<.*$", "", target).strip()
+    if not target:
+        return None
+    name = target.split("::")[-1].strip()
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
+        return name
+    return None
+
+
+def _item_at(line: str, lang: str):
+    """Return (kind, name) if `line` starts a declaration."""
+    if lang == "rust":
+        m = RUST_FN_RE.match(line)
+        if m:
+            return "fn", m.group(1)
+        m = RUST_AGG_RE.match(line)
+        if m:
+            kind = re.search(r"(struct|enum|trait|union)", line).group(1)
+            return kind, m.group(1)
+        name = _rust_impl_name(line)
+        if name:
+            return "impl", name
+        for kind, rx in (
+            ("type", RUST_TYPE_RE),
+            ("const", RUST_CONST_RE),
+            ("static", RUST_STATIC_RE),
+            ("mod", RUST_MOD_RE),
+        ):
+            m = rx.match(line)
+            if m:
+                return kind, m.group(1)
+        return None
+    m = GO_FUNC_RE.match(line)
+    if m:
+        return "func", m.group(1)
+    m = GO_TYPE_RE.match(line)
+    if m:
+        return "type", m.group(1)
+    m = GO_VAR_CONST_RE.match(line)
+    if m:
+        kind = "var" if line.lstrip().startswith("var") else "const"
+        return kind, m.group(1)
+    return None
+
+
+# --------------------------------------------------------------------------- item spans
+
+
+def _attach_docs(i: int, lines) -> int:
+    s = i
+    while s > 0:
+        t = lines[s - 1].strip()
+        if not t:
+            break
+        if t.startswith("//") or t.startswith("#[") or t.startswith("#!["):
+            s -= 1
+            continue
+        break
+    return s
+
+
+def _item_end(i: int, depth_before, depth_after, opens, lines) -> int:
+    n = len(lines)
+    d0 = depth_before[i]
+    for j in range(i, n):
+        if opens[j]:
+            for k in range(j, n):
+                if depth_after[k] <= d0:
+                    return k
+            return n - 1
+        if ";" in lines[j] and depth_after[j] == d0:
+            return j
+        if j - i > 12:
+            return j
+    return n - 1
+
+
+def find_items(text: str, lang: str, depth_before, depth_after, opens):
+    lines = text.split("\n")
+    items = []
+    for i, raw in enumerate(lines):
+        hit = _item_at(raw, lang)
+        if not hit:
+            continue
+        kind, name = hit
+        # Local const/static/type/var inside a body are not the item the cursor is in.
+        if kind in ("type", "const", "var", "static", "mod") and depth_before[i] != 0:
+            continue
+        end = _item_end(i, depth_before, depth_after, opens, lines)
+        start = _attach_docs(i, lines)
+        items.append(Item(kind, name, start, i, end))
+    return items
+
+
+def innermost(items, line_no: int):
+    """Smallest span covering the 1-based line_no."""
+    target = line_no - 1
+    best = None
+    for it in items:
+        if it.start <= target <= it.end:
+            if best is None or (it.end - it.start, -it.start) < (best.end - best.start, -best.start):
+                best = it
+    return best
+
+
+# --------------------------------------------------------------------------- imports
+
+
+def collect_imports(text: str, lang: str, depth_before) -> str:
+    lines = text.split("\n")
+    out = []
+    if lang == "rust":
+        i = 0
+        while i < len(lines):
+            if depth_before[i] == 0 and re.match(
+                r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?use\s+", lines[i]
+            ):
+                stmt = lines[i].rstrip()
+                while ";" not in stmt and i + 1 < len(lines):
+                    i += 1
+                    stmt += "\n" + lines[i].rstrip()
+                out.append(stmt)
+            i += 1
+    else:
+        i = 0
+        while i < len(lines):
+            l = lines[i]
+            if re.match(r"^\s*import\s*\(", l):
+                block = [l.rstrip()]
+                i += 1
+                while i < len(lines):
+                    block.append(lines[i].rstrip())
+                    if lines[i].strip().startswith(")"):
+                        break
+                    i += 1
+                out.append("\n".join(block))
+            elif re.match(r'^\s*import\s+"', l):
+                out.append(l.rstrip())
+            i += 1
+    joined = "\n".join(out)
+    return "\n".join(joined.split("\n")[:20])
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def fence_for(code: str) -> str:
+    runs = re.findall(r"`+", code)
+    longest = max((len(r) for r in runs), default=0)
+    return "`" * max(3, longest + 1)
+
+
+def glossary_lines(lang: str, unit_text: str):
+    try:
+        data = json.loads(GLOSSARY_PATH.read_text(encoding="utf-8") or "{}")
+    except (OSError, json.JSONDecodeError):
+        return []
+    entries = data.get(lang) or {}
+    out = []
+    for key, text in entries.items():
+        if key and key in unit_text:
+            out.append(f"- `{key}` — {text}")
+    return out
+
+
+def symbol_matches(symbol: str, item_name: str) -> bool:
+    if not symbol or not item_name:
+        return True
+    for seg in symbol.split(" > "):
+        if item_name in seg:
+            return True
+        ids = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", seg)
+        if item_name in ids:
+            return True
+    return False
+
+
+def pick_workdir(file_path: Path, root: str | None, text_lang: str) -> str:
+    if root and Path(root).is_dir():
+        return root
+    marker = "Cargo.toml" if text_lang == "rust" else "go.mod"
+    cur = file_path.parent
+    for _ in range(30):
+        if (cur / marker).is_file():
+            return str(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return str(file_path.parent)
+
+
+def display_path(file_path: Path, root: str | None) -> str:
+    if root:
+        try:
+            return str(file_path.resolve().relative_to(Path(root).resolve()))
+        except ValueError:
+            pass
+    return str(file_path)
+
+
+def run_model(user_message: str, workdir: str):
+    pi_exe = resolve_pi()
+    if pi_exe is None:
+        print("pi is not on PATH")
+        return None, 0.0
+    env = os.environ.copy()
+    node = find_node()
+    if node:
+        env["PATH"] = str(Path(node).parent) + os.pathsep + env.get("PATH", "")
+    argv = [
+        pi_exe,
+        "-p",
+        "--no-session",
+        "--no-builtin-tools",
+        "--no-context-files",
+        "--provider",
+        MODEL_PROVIDER,
+        "--model",
+        MODEL_ID,
+        "--append-system-prompt",
+        str(PROMPT_PATH),
+        "--",
+        user_message,
+    ]
+    started = time.monotonic()
+    try:
+        res = subprocess.run(
+            argv,
+            cwd=workdir,
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT_S,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"timed out after {TIMEOUT_S}s")
+        return None, time.monotonic() - started
+    except FileNotFoundError:
+        print("pi is not on PATH")
+        return None, time.monotonic() - started
+    if res.returncode != 0:
+        err = (res.stderr or "").strip()
+        lines = [ln for ln in err.splitlines() if ln.strip()] if err else []
+        errors = [ln for ln in lines if "Error" in ln]
+        msg = errors[0] if errors else (lines[0] if lines else f"pi exited with {res.returncode}")
+        print(f"pi failed: {msg.strip()[:500]}")
+        return None, time.monotonic() - started
+    out = (res.stdout or "").strip()
+    if not out:
+        print("no answer")
+        return None, time.monotonic() - started
+    return out, time.monotonic() - started
+
+
+# --------------------------------------------------------------------------- main
+
+
+def main(argv=None) -> int:
+    env = os.environ
+    p = argparse.ArgumentParser(add_help=True)
+    p.add_argument("--file")
+    p.add_argument("--row")
+    p.add_argument("--symbol")
+    p.add_argument("--selected")
+    p.add_argument("--root")
+    args = p.parse_args(argv)
+
+    file_arg = args.file if args.file is not None else env.get("ZED_FILE", "")
+    row_arg = args.row if args.row is not None else env.get("ZED_ROW", "")
+    symbol = args.symbol if args.symbol is not None else env.get("ZED_SYMBOL", "")
+    selected = args.selected if args.selected is not None else env.get("ZED_SELECTED_TEXT", "")
+    root = args.root if args.root is not None else env.get("ZED_WORKTREE_ROOT", "")
+
+    if not file_arg:
+        print("no active file")
+        return 1
+    file_path = Path(file_arg).expanduser()
+    suffix = file_path.suffix.lower()
+    lang = {".rs": "rust", ".go": "go"}.get(suffix)
+    if not lang:
+        print(f"unsupported file type '{suffix}' — only Rust and Go are supported")
+        return 1
+    try:
+        text = file_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        print(f"cannot read {file_path}: {exc}")
+        return 1
+
+    lines = text.split("\n")
+    depth_before, depth_after, opens = scan_structure(text)
+    items = find_items(text, lang, depth_before, depth_after, opens)
+
+    unit_text = ""
+    instruction = ""
+    start_line = end_line = 1
+    context_text = None
+    context_label = ""
+    ctx_start = ctx_end = 0
+    header_name = "line"
+
+    if selected.strip():
+        header_name = "selection"
+        unit_text = selected.rstrip()
+        idx = text.find(selected.strip())
+        if idx != -1:
+            start_line = text.count("\n", 0, idx) + 1
+            end_line = start_line + selected.count("\n")
+            enc = innermost(items, start_line)
+            if enc is not None:
+                enc_text = "\n".join(lines[enc.start : enc.end + 1]).strip("\n")
+                if enc_text.strip() != unit_text.strip():
+                    context_text = enc_text
+                    context_label = enc.label
+                    ctx_start, ctx_end = enc.start + 1, enc.end + 1
+        else:
+            try:
+                start_line = int(row_arg) if row_arg else 1
+            except ValueError:
+                start_line = 1
+            end_line = start_line + selected.count("\n")
+        instruction = f"Explain this selection (lines {start_line}-{end_line})."
+
+    else:
+        if not row_arg:
+            print("no cursor position")
+            return 1
+        try:
+            row = int(row_arg)
+        except ValueError:
+            print(f"invalid row '{row_arg}'")
+            return 1
+        if row < 1 or row > len(lines):
+            print(f"line {row} is out of range")
+            return 1
+        item = innermost(items, row)
+        if item is not None:
+            if not symbol_matches(symbol, item.name):
+                print(
+                    f"save the file and retry (cursor is in '{symbol}', "
+                    f"file has '{item.name}' at line {item.decl + 1})"
+                )
+                return 1
+            header_name = item.name
+            unit_text = "\n".join(lines[item.start : item.end + 1]).strip("\n")
+            start_line, end_line = item.start + 1, item.end + 1
+            instruction = f"Explain this item: {item.label} (lines {start_line}-{end_line})."
+        else:
+            line_text = lines[row - 1]
+            if not line_text.strip():
+                print("nothing to explain here")
+                return 0
+            header_name = "line"
+            unit_text = line_text
+            start_line = end_line = row
+            instruction = f"Explain this line (line {row})."
+
+    imports = collect_imports(text, lang, depth_before)
+    glossary = glossary_lines(lang, unit_text)
+
+    fence = fence_for(unit_text)
+    parts = [f"Language: {lang}", f"File: {file_path}", instruction, ""]
+    if imports:
+        parts += [
+            "Imports (top of file):",
+            f"{fence}{lang}",
+            imports,
+            fence,
+            "",
+        ]
+    if glossary:
+        parts += ["Glossary:"] + glossary + [""]
+    parts += [
+        f"Code (lines {start_line}-{end_line}):",
+        f"{fence}{lang}",
+        unit_text,
+        fence,
+    ]
+    if context_text:
+        cfence = fence_for(context_text)
+        parts += [
+            "",
+            f"Enclosing context only ({context_label}, lines {ctx_start}-{ctx_end}):",
+            f"{cfence}{lang}",
+            context_text,
+            cfence,
+        ]
+    user_message = "\n".join(parts)
+
+    workdir = pick_workdir(file_path, root, lang)
+    out, elapsed = run_model(user_message, workdir)
+    if out is None:
+        return 1
+
+    shown = display_path(file_path, root)
+    print(f"\033[2m{header_name} — {shown}:{start_line}-{end_line} ({elapsed:.1f}s)\033[0m")
+    print()
+    print(out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
