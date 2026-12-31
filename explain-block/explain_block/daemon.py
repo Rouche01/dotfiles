@@ -180,6 +180,14 @@ def _daemon_handle(client, opened, lang, req):
             opened[uri] = (h, mark, diags)
         else:
             liveness = 3.0 if getattr(languages.get(lang), "LIVENESS_PROBE", False) else None
+            probe_positions = None
+            if getattr(languages.get(lang), "PROBE_READINESS", False):
+                start0 = max(0, req["start"] - 1)
+                end0 = min(req["end"] - 1, len(lines) - 1)
+                probe_positions = [
+                    {"line": li, "character": col}
+                    for _tok, li, col in _hover_candidates(lines, start0, end0, lang)
+                ]
             diags, info = _await_ready(
                 client,
                 uri,
@@ -187,13 +195,14 @@ def _daemon_handle(client, opened, lang, req):
                 require_idle=False,
                 timeout_s=30,
                 liveness_every=liveness,
+                probe_positions=probe_positions,
             )
-            if diags is None:
+            if not info.get("ready"):
                 return {
                     "status": "unavailable",
                     "reason": f"daemon: no diagnostics after didOpen ({_ready_failure_detail(client, info)})",
                 }
-            opened[uri] = (h, mark, diags)
+            opened[uri] = (h, mark, diags if diags is not None else "unknown")
     if not shared:
         # Cheap liveness ping. The cached-diagnostics path below skips _await_ready, so a
         # server that went silent after an earlier request would otherwise make every
@@ -228,7 +237,9 @@ def _start_client(lang, workdir):
         return None
     client = None
     try:
-        client = LspClient(cmd, workdir)
+        client = LspClient(
+            cmd, workdir, configuration=getattr(languages.get(lang), "LSP_CONFIGURATION", None)
+        )
         _initialize_lsp(client, workdir, lang)
         return client
     except Exception:

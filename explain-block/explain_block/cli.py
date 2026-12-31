@@ -119,7 +119,10 @@ def main(argv=None) -> int:
     suffix = file_path.suffix.lower()
     lang = languages.language_for_suffix(suffix)
     if not lang:
-        print(f"unsupported file type '{suffix}' — supported languages: Rust, Go, Python")
+        print(
+            f"unsupported file type '{suffix}' — supported languages: Rust, Go, Python, "
+            "JavaScript, TypeScript"
+        )
         return 1
     try:
         text = file_path.read_text(encoding="utf-8", errors="replace")
@@ -129,7 +132,7 @@ def main(argv=None) -> int:
 
     lines = text.split("\n")
     lang_mod = languages.get(lang)
-    depth_before, depth_after, opens = scan_structure(text)
+    depth_before, depth_after, opens = scan_structure(text, lang)
     items = lang_mod.find_items(text, depth_before, depth_after, opens)
 
     unit_text = ""

@@ -76,6 +76,22 @@ def _python_lsp_command():
     return None
 
 
+def _js_lsp_command(lang: str = "typescript"):
+    """vtsls as downloaded by Zed, launched with Zed's bundled Node."""
+    entry_rel = Path("languages/vtsls/node_modules/@vtsls/language-server/bin/vtsls.js")
+    for base in _zed_dirs():
+        entry = base / entry_rel
+        if entry.is_file():
+            node = find_zed_node()
+            if node:
+                return [node, str(entry), "--stdio"]
+    for name in ("typescript-language-server", "vtsls"):
+        p = shutil.which(name)
+        if p:
+            return [p, "--stdio"]
+    return None
+
+
 def find_lspmux() -> str | None:
     p = shutil.which("lspmux")
     if p:
@@ -173,4 +189,6 @@ def _lsp_command(lang: str):
         return [gopls]
     if lang == "python":
         return _python_lsp_command()
+    if lang in ("javascript", "javascriptreact", "typescript", "typescriptreact"):
+        return _js_lsp_command(lang)
     return None

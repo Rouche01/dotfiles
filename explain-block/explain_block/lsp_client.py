@@ -12,7 +12,8 @@ LSP_READY_TIMEOUT_S = 60
 class LspClient:
     """Minimal JSON-RPC-over-stdio LSP client: initialize, hover, inlayHint, diagnostics."""
 
-    def __init__(self, cmd, cwd):
+    def __init__(self, cmd, cwd, configuration=None):
+        self._configuration = configuration
         self.proc = subprocess.Popen(
             cmd,
             cwd=cwd,
@@ -87,7 +88,10 @@ class LspClient:
             method = msg.get("method")
             if method == "workspace/configuration":
                 items = ((msg.get("params") or {}).get("items")) or []
-                result = [None] * len(items)
+                if self._configuration is not None:
+                    result = [self._configuration for _ in items]
+                else:
+                    result = [None] * len(items)
             elif method == "workspace/workspaceFolders":
                 result = []
             else:
@@ -136,6 +140,7 @@ def _await_ready(
     timeout_s=LSP_READY_TIMEOUT_S,
     liveness_every=None,
     probe_timeout=4.0,
+    probe_positions=None,
 ):
     """Wait for a publishDiagnostics notification for uri after `since_index` and, when
     require_idle, for all $/progress work to finish (rust-analyzer's cache priming returns
@@ -144,12 +149,20 @@ def _await_ready(
     liveness_every: when set, after that many seconds without diagnostics send a cheap
     textDocument/documentSymbol request; if the server does not answer within probe_timeout
     it is silent/hung -> return early with info['unresponsive'] = True so the caller can
-    recycle it instead of waiting for the full timeout."""
+    recycle it instead of waiting for the full timeout.
+
+    probe_positions: for servers that do not publish diagnostics for clean files (vtsls):
+    hover one of these positions in a loop; a non-null answer marks semantic readiness
+    (info['ready'] = True, diagnostics may be None)."""
     started = time.monotonic()
     deadline = started + timeout_s
     last_probe = started
+    next_hover_probe = started
+    next_symbol_probe = started
     diag = None
     active = set()
+    probe_mode = probe_positions is not None
+    probes = list(probe_positions or [])[:3]
     while time.monotonic() < deadline:
         diag = None
         for n in reversed(client.notifications[since_index:]):
@@ -177,7 +190,75 @@ def _await_ready(
                 "waited": time.monotonic() - started,
                 "active": [],
                 "diagnostics_seen": True,
+                "ready": True,
             }
+        if probe_mode and not probes and time.monotonic() >= next_symbol_probe:
+            # No hover-able token in the range (comment line, literal, single-char name):
+            # accept a documentSymbol answer as readiness, like the shared-lspmux probe.
+            try:
+                res = client.request(
+                    "textDocument/documentSymbol",
+                    {"textDocument": {"uri": uri}},
+                    timeout=5,
+                )
+            except TimeoutError:
+                res = None
+            if res is not None and res.get("result"):
+                grace_deadline = time.monotonic() + 0.3
+                while True:
+                    for n in reversed(client.notifications[since_index:]):
+                        if n.get("method") == "textDocument/publishDiagnostics":
+                            p = n.get("params") or {}
+                            if p.get("uri") == uri:
+                                return p.get("diagnostics") or [], {
+                                    "waited": time.monotonic() - started,
+                                    "diagnostics_seen": True,
+                                    "ready": True,
+                                }
+                    if time.monotonic() >= grace_deadline:
+                        break
+                    time.sleep(0.1)
+                return None, {
+                    "waited": time.monotonic() - started,
+                    "diagnostics_seen": False,
+                    "active": sorted(active),
+                    "ready": True,
+                }
+            next_symbol_probe = time.monotonic() + 0.5
+        if probes and time.monotonic() >= next_hover_probe:
+            for pos in probes:
+                try:
+                    res = client.request(
+                        "textDocument/hover",
+                        {"textDocument": {"uri": uri}, "position": pos},
+                        timeout=5,
+                    )
+                except TimeoutError:
+                    continue
+                if res.get("result") is not None:
+                    # Give publishDiagnostics a short grace window: vtsls sends it just after
+                    # the first semantic analysis, which is what the hover probe waited for.
+                    grace_deadline = time.monotonic() + 1.2
+                    while True:
+                        for n in reversed(client.notifications[since_index:]):
+                            if n.get("method") == "textDocument/publishDiagnostics":
+                                p = n.get("params") or {}
+                                if p.get("uri") == uri:
+                                    return p.get("diagnostics") or [], {
+                                        "waited": time.monotonic() - started,
+                                        "diagnostics_seen": True,
+                                        "ready": True,
+                                    }
+                        if time.monotonic() >= grace_deadline:
+                            break
+                        time.sleep(0.1)
+                    return None, {
+                        "waited": time.monotonic() - started,
+                        "diagnostics_seen": False,
+                        "active": sorted(active),
+                        "ready": True,
+                    }
+            next_hover_probe = time.monotonic() + 0.5
         if liveness_every and (time.monotonic() - last_probe) >= liveness_every:
             try:
                 client.request(

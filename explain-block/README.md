@@ -1,7 +1,8 @@
 # explain-block
 
 A Zed task that turns the function (or selection, or line) under the cursor into a short
-plain-language gist, so unfamiliar Rust, Go or Python code stops being a black box.
+plain-language gist, so unfamiliar Rust, Go, Python or JavaScript/TypeScript code stops being
+a black box.
 
 ## What it does
 
@@ -25,11 +26,21 @@ and builds a `Fact sheet (from the language server)` section for the range:
 - **Go** → gopls: hover + diagnostics (gopls returns no inlay hints, so no types list).
 - **Python** → basedpyright: inlay hints + hover + diagnostics (no lspmux sharing —
   basedpyright has no daemon mode; it runs as a direct server inside our warm daemon).
+- **JavaScript / TypeScript** → vtsls: inlay hints + hover + diagnostics when present.
+  vtsls returns no inlay hints unless TypeScript settings are supplied — the tool answers
+  its `workspace/configuration` request with `typescript.inlayHints.*` enabled
+  (`LSP_CONFIGURATION` in `languages/javascript.py`). vtsls does **not** publish
+  diagnostics for clean files, so readiness uses a hover probe (`PROBE_READINESS`) instead
+  of waiting for `publishDiagnostics`; the `Diagnostics:` section is omitted when none
+  arrive. No lspmux sharing yet (runs as a direct server inside our warm daemon).
+  Language ids: `.js/.mjs/.cjs` → javascript, `.jsx` → javascriptreact, `.ts/.mts/.cts` →
+  typescript, `.tsx` → typescriptreact (all one module).
 
 Workdir: the language server is rooted at the **nearest project marker walking up from
 the file** — not at `ZED_WORKTREE_ROOT`. Markers: `Cargo.toml` (Rust), `go.mod` (Go),
 `pyproject.toml` / `pyrightconfig.json` / `setup.py` / `setup.cfg` / `requirements.txt`
-(Python). A monorepo worktree root may have no manifest there; rust-analyzer then fails
+(Python), `tsconfig.json` / `jsconfig.json` / `package.json` (JS/TS). A monorepo
+worktree root may have no manifest there; rust-analyzer then fails
 with `FetchWorkspaceError` and never publishes diagnostics. `ZED_WORKTREE_ROOT` is only
 a fallback when no manifest is found.
 
@@ -40,7 +51,10 @@ on PATH that answers `--version`. gopls comes from PATH / `~/go/bin/gopls`. base
 taken from Zed's download (`~/Library/Application Support/Zed/languages/basedpyright/
 node_modules/basedpyright/langserver.index.js`) and launched with **Zed's bundled Node**
 (`<zed>/node/*/bin/node --stdio`) — the task login shell's `node` may be an old nvm default;
-fallbacks are `basedpyright-langserver` / `pyright-langserver` on PATH.
+fallbacks are `basedpyright-langserver` / `pyright-langserver` on PATH. vtsls is taken
+from Zed's download (`~/Library/Application Support/Zed/languages/vtsls/node_modules/
+@vtsls/language-server/bin/vtsls.js`) with **Zed's bundled Node**; fallback is
+`typescript-language-server --stdio` on PATH.
 
 Readiness: after `textDocument/didOpen` the client waits until diagnostics for the file
 arrive **and** all `$/progress` work is idle (rust-analyzer primes its cache; fetching hints
@@ -127,7 +141,9 @@ before the result is printed. Only when stdout is a TTY; `NO_SPINNER=1` disables
 2. **No selection, cursor inside an item** → explain that whole item: function/method,
    struct, enum, trait, union, impl block, type alias, const, static, mod (Rust), or
    func, type, var, const (Go), or `def` / `async def` / `class` (Python; indentation
-   defines the block, contiguous decorators `@...` and `#` comments above are included).
+   defines the block, contiguous decorators `@...` and `#` comments above are included),
+   or function / arrow const / class / method / interface / type / enum (JS/TS; brace
+   matched, JSDoc and `//` comments above are included).
    Preceding doc comments and attributes are included.
 3. **No selection, cursor not inside any item** (e.g. a `use`/`import` line, an attribute,
    a `mod` declaration) → explain the current line.
@@ -149,7 +165,7 @@ explain-block/explain_block/           the package (Python 3, stdlib only)
   lsp_client.py                        LspClient + readiness waits
   lsp_facts.py                         hover/inlay-hint/diagnostics fact sheet
   daemon.py                            warm LSP daemon (unix socket)
-  languages/                           per-language support (rust.py, go.py, python.py, scanner.py, base.py)
+  languages/                           per-language support (rust.py, go.py, python.py, javascript.py, scanner.py, base.py)
 explain-block/tests/                   python3 -m unittest discover -s tests -v
 explain-block/prompt.md                system prompt / output contract
 explain-block/glossary.json            {"rust": {"?": "…"}, "go": {"defer": "…"}}  (starts {})
@@ -224,8 +240,10 @@ something unexplained (target ≤30 entries).
 
 ## Notes / limits
 
-- Rust and Go only (`.rs`, `.go`); anything else prints an unsupported-type error.
-- v0 has no LSP fact sheet — the model reads the code, doc comment, and imports.
-- The booleans are pragmatic: braces inside comments/strings are ignored by a small
+- Unsupported extensions print an unsupported-type error.
+- The tokenisers are pragmatic: braces inside comments/strings are ignored by a small
   hand-written scanner (line comments, block comments, quoted strings, char literals,
-  Go backtick strings, Rust raw strings).
+  Go backtick strings, Rust raw strings; JS/TS template literals are treated as opaque and
+  single-quoted strings as strings — regex literals are a known gap).
+- JS/TS item extraction is a pragmatic subset: a `def`/function-like pattern inside a
+  string or unusual syntax may fall back to the current-line explanation.

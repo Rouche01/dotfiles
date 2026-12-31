@@ -1,4 +1,4 @@
-"""Brace-depth scanner shared by the brace-based languages (Rust, Go)."""
+"""Brace-depth scanner shared by the brace-based languages (Rust, Go, JavaScript/TypeScript)."""
 from __future__ import annotations
 
 
@@ -24,8 +24,13 @@ def _raw_string_end(text: str, i: int):
     return end + len(term)
 
 
-def scan_structure(text: str):
-    """Brace depth per line, ignoring braces inside comments and string/char literals."""
+JS_LANGS = ("javascript", "javascriptreact", "typescript", "typescriptreact")
+
+
+def scan_structure(text: str, lang: str | None = None):
+    """Brace depth per line, ignoring braces inside comments and string/char literals.
+    `lang` switches single quotes from Rust char-literal to JS string semantics."""
+    js = lang in JS_LANGS
     lines = text.split("\n")
     n_lines = len(lines)
     depth_before = [0] * n_lines
@@ -104,7 +109,22 @@ def scan_structure(text: str):
                 i += 1
             i += 1
             continue
-        if c == "'":  # char literal vs Rust lifetime
+        if c == "'":  # char literal vs Rust lifetime; JS single-quoted string
+            if js:
+                i += 1
+                while i < n and text[i] != "'":
+                    if text[i] == "\\":
+                        i += 1
+                        if i < n and text[i] == "\n":
+                            newline()
+                        i += 1
+                    elif text[i] == "\n":
+                        newline()
+                        i += 1
+                    else:
+                        i += 1
+                i += 1
+                continue
             if i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\\":
                 i += 3
                 continue

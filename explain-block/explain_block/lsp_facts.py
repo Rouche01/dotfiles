@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from . import languages
+from .languages.scanner import JS_LANGS
 from .lsp_client import (
     LSP_READY_TIMEOUT_S,
     LspClient,
@@ -71,12 +72,23 @@ def _hover_candidates(lines, start0, end0, lang, limit=16):
     """Pick up to `limit` distinctive identifiers in the range: calls/methods first,
     then types, then the rest. Returns [(token, line_idx, col)]."""
     keywords = languages.get(lang).KEYWORDS
+    is_js = lang in JS_LANGS
     seen = {}
     for idx in range(max(0, start0), min(len(lines) - 1, end0) + 1):
         code = lines[idx]
-        cut = code.find("#") if lang == "python" else code.find("//")
-        if cut != -1:
-            code = code[:cut]
+        if is_js:
+            if code.lstrip().startswith(("/*", "*", "*/")):
+                continue  # JSDoc / block-comment line
+            cut = code.find("//")
+            if cut != -1:
+                code = code[:cut]
+            block = code.find("/*")
+            if block != -1:
+                code = code[:block]
+        else:
+            cut = code.find("#") if lang == "python" else code.find("//")
+            if cut != -1:
+                code = code[:cut]
         if not code.strip():
             continue
         for m in IDENT_RE.finditer(code):
@@ -133,13 +145,13 @@ def _collect_facts(client, uri, lines, start_line, end_line, lang, diagnostics):
     }
 
     raw_hints = []
+    request_timeouts = 0
     if getattr(languages.get(lang), "INLAY_HINTS", False):
         # rust-analyzer can return empty/partial hints right after priming, so retry briefly
         # for Rust only. Other servers (basedpyright) answer synchronously — an empty result
         # is a real "no hints in this range" and retrying would just waste 3 s.
         retry = lang == "rust"
         retry_until = time.monotonic() + (3.0 if retry else 0.0)
-        request_timeouts = 0
         while True:
             try:
                 res = client.request(
@@ -232,7 +244,9 @@ def build_fact_sheet(lang, file_path, workdir, text, lines, start_line, end_line
         return "unavailable", f"no language server found for {lang}"
     uri = "file://" + str(file_path)
     try:
-        client = LspClient(cmd, workdir)
+        client = LspClient(
+            cmd, workdir, configuration=getattr(languages.get(lang), "LSP_CONFIGURATION", None)
+        )
     except OSError as exc:
         return "unavailable", f"cannot start language server: {exc}"
     try:
@@ -265,8 +279,23 @@ def build_fact_sheet(lang, file_path, workdir, text, lines, start_line, end_line
             if not ready:
                 return "unavailable", "shared rust-analyzer did not answer (lspmux)"
             return "ok", _collect_facts(client, uri, lines, start_line, end_line, lang, diags)
-        diagnostics, info = _await_ready(client, uri, timeout_s=LSP_READY_TIMEOUT_S)
-        if diagnostics is None:
+        liveness = 3.0 if getattr(languages.get(lang), "LIVENESS_PROBE", False) else None
+        probe_positions = None
+        if getattr(languages.get(lang), "PROBE_READINESS", False):
+            start0 = max(0, start_line - 1)
+            end0 = min(end_line - 1, len(lines) - 1)
+            probe_positions = [
+                {"line": li, "character": col}
+                for _tok, li, col in _hover_candidates(lines, start0, end0, lang)
+            ]
+        diagnostics, info = _await_ready(
+            client,
+            uri,
+            timeout_s=LSP_READY_TIMEOUT_S,
+            liveness_every=liveness,
+            probe_positions=probe_positions,
+        )
+        if not info.get("ready"):
             return (
                 "unavailable",
                 f"language server did not become ready ({_ready_failure_detail(client, info)})",
