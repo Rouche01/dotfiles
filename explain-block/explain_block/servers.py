@@ -104,7 +104,7 @@ def find_lspmux() -> str | None:
 
 def shared_ls_enabled() -> bool:
     """EXPLAIN_BLOCK_USE_LSPMUX=1 turns on sharing the language server with Zed where
-    possible: lspmux for Rust (shared rust-analyzer) and gopls' own daemon for Go
+    possible: lspmux for Rust and JavaScript/TypeScript, and gopls' own daemon for Go
     (`gopls -remote=auto`). Without it, the tool spawns a private language server."""
     return os.environ.get("EXPLAIN_BLOCK_USE_LSPMUX", "").strip().lower() in (
         "1",
@@ -115,7 +115,7 @@ def shared_ls_enabled() -> bool:
 
 
 def use_lspmux() -> bool:
-    """Rust: lspmux is installed and its server is reachable."""
+    """lspmux is enabled via the env switch, installed, and its server is reachable."""
     if not shared_ls_enabled():
         return False
     exe = find_lspmux()
@@ -126,6 +126,32 @@ def use_lspmux() -> bool:
         return res.returncode == 0
     except Exception:
         return False
+
+
+# Wrapper scripts (dotfiles/bin, symlinked into ~/.local/bin) that Zed's lsp config and
+# this tool both pass as lspmux --server-path. lspmux keys shared instances on
+# (workspace, environment, server command), so the string must match exactly.
+LSPMUX_WRAPPERS = {
+    "rust": ".local/bin/zed-rust-analyzer",
+    "typescript": ".local/bin/zed-vtsls",
+    "typescriptreact": ".local/bin/zed-vtsls",
+    "javascript": ".local/bin/zed-vtsls",
+    "javascriptreact": ".local/bin/zed-vtsls",
+}
+
+
+def lspmux_wrapper(lang: str) -> str | None:
+    rel = LSPMUX_WRAPPERS.get(lang)
+    if not rel:
+        return None
+    p = Path.home() / rel
+    return str(p) if p.is_file() and os.access(p, os.X_OK) else None
+
+
+def uses_lspmux(lang: str) -> bool:
+    """True when `lang` should go through lspmux with the same --server-path string Zed's
+    lsp config uses (wrapper exists and the lspmux server is reachable)."""
+    return lspmux_wrapper(lang) is not None and use_lspmux()
 
 
 _gopls_remote_ok = None
@@ -158,15 +184,8 @@ def _lsp_command(lang: str):
         ra = find_rust_analyzer()
         if not ra:
             return None
-        if use_lspmux():
-            # Use the same --server-path string Zed's lsp config uses: lspmux keys shared
-            # instances on (workspace, environment, server command), so the wrapper path
-            # must match exactly or a second rust-analyzer gets spawned.
-            wrapper = Path.home() / ".local/bin/zed-rust-analyzer"
-            server_path = (
-                str(wrapper) if wrapper.is_file() and os.access(wrapper, os.X_OK) else ra
-            )
-            return [find_lspmux(), "client", "--server-path", server_path]
+        if uses_lspmux("rust"):
+            return [find_lspmux(), "client", "--server-path", lspmux_wrapper("rust")]
         return [ra]
     if lang == "go":
         gopls = shutil.which("gopls")
@@ -188,7 +207,11 @@ def _lsp_command(lang: str):
             return [gopls, "-remote=auto"]
         return [gopls]
     if lang == "python":
+        # basedpyright is not lspmux-compatible: it emits window/logMessage before the
+        # initialize response, which lspmux's server handshake rejects. Always direct.
         return _python_lsp_command()
     if lang in ("javascript", "javascriptreact", "typescript", "typescriptreact"):
+        if uses_lspmux(lang):
+            return [find_lspmux(), "client", "--server-path", lspmux_wrapper(lang)]
         return _js_lsp_command(lang)
     return None

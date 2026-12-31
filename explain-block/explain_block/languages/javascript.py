@@ -18,6 +18,9 @@ INLAY_HINTS = True
 INIT_OPTIONS = {}
 LIVENESS_PROBE = True
 PROBE_READINESS = True
+# vtsls handles a monorepo root without a root tsconfig/package.json; accepting any
+# ZED_WORKTREE_ROOT keeps the lspmux workspace key identical to Zed's window root.
+WORKTREE_ROOT_OK = True
 # vtsls returns no inlay hints unless TypeScript settings are supplied; this is answered to
 # the server's workspace/configuration request (see LspClient).
 LSP_CONFIGURATION = {

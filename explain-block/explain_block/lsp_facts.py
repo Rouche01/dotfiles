@@ -16,7 +16,7 @@ from .lsp_client import (
     _await_shared_ready,
     _ready_failure_detail,
 )
-from .servers import lsp_command, use_lspmux
+from .servers import lsp_command, uses_lspmux
 
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
@@ -255,7 +255,7 @@ def build_fact_sheet(lang, file_path, workdir, text, lines, start_line, end_line
             "textDocument/didOpen",
             {"textDocument": {"uri": uri, "languageId": lang, "version": 1, "text": text}},
         )
-        if lang == "rust" and use_lspmux():
+        if uses_lspmux(lang):
             client.notify(
                 "textDocument/didChange",
                 {
@@ -277,7 +277,7 @@ def build_fact_sheet(lang, file_path, workdir, text, lines, start_line, end_line
                 client, uri, 0, rng, probe_positions=probe_positions
             )
             if not ready:
-                return "unavailable", "shared rust-analyzer did not answer (lspmux)"
+                return "unavailable", "shared language server did not answer (lspmux)"
             return "ok", _collect_facts(client, uri, lines, start_line, end_line, lang, diags)
         liveness = 3.0 if getattr(languages.get(lang), "LIVENESS_PROBE", False) else None
         probe_positions = None

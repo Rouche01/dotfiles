@@ -24,25 +24,28 @@ and builds a `Fact sheet (from the language server)` section for the range:
   call arguments) + `textDocument/hover` on up to 16 identifiers (calls/methods first,
   then types) + `publishDiagnostics` for the range.
 - **Go** → gopls: hover + diagnostics (gopls returns no inlay hints, so no types list).
-- **Python** → basedpyright: inlay hints + hover + diagnostics (no lspmux sharing —
-  basedpyright has no daemon mode; it runs as a direct server inside our warm daemon).
+- **Python** → basedpyright: inlay hints + hover + diagnostics. Always a direct server
+  inside our warm daemon — basedpyright is **not lspmux-compatible** (it emits
+  `window/logMessage` before the initialize response and lspmux's server handshake rejects
+  that: "first server message was not initialize response").
 - **JavaScript / TypeScript** → vtsls: inlay hints + hover + diagnostics when present.
   vtsls returns no inlay hints unless TypeScript settings are supplied — the tool answers
   its `workspace/configuration` request with `typescript.inlayHints.*` enabled
   (`LSP_CONFIGURATION` in `languages/javascript.py`). vtsls does **not** publish
   diagnostics for clean files, so readiness uses a hover probe (`PROBE_READINESS`) instead
   of waiting for `publishDiagnostics`; the `Diagnostics:` section is omitted when none
-  arrive. No lspmux sharing yet (runs as a direct server inside our warm daemon).
+  arrive. Shares vtsls with Zed through lspmux when the env switch is on (see below).
   Language ids: `.js/.mjs/.cjs` → javascript, `.jsx` → javascriptreact, `.ts/.mts/.cts` →
   typescript, `.tsx` → typescriptreact (all one module).
 
 Workdir: the language server is rooted at the **nearest project marker walking up from
-the file** — not at `ZED_WORKTREE_ROOT`. Markers: `Cargo.toml` (Rust), `go.mod` (Go),
-`pyproject.toml` / `pyrightconfig.json` / `setup.py` / `setup.cfg` / `requirements.txt`
-(Python), `tsconfig.json` / `jsconfig.json` / `package.json` (JS/TS). A monorepo
-worktree root may have no manifest there; rust-analyzer then fails
-with `FetchWorkspaceError` and never publishes diagnostics. `ZED_WORKTREE_ROOT` is only
-a fallback when no manifest is found.
+the file**, or at `ZED_WORKTREE_ROOT` when that is a project root. Markers: `Cargo.toml`
+(Rust), `go.mod` (Go), `pyproject.toml` / `pyrightconfig.json` / `setup.py` /
+`setup.cfg` / `requirements.txt` (Python), `tsconfig.json` / `jsconfig.json` /
+`package.json` (JS/TS). A monorepo worktree root may have no manifest there; rust-analyzer
+then fails with `FetchWorkspaceError` and never publishes diagnostics. JS/TS
+(`WORKTREE_ROOT_OK`) accept any existing `ZED_WORKTREE_ROOT` — vtsls handles a monorepo
+root fine, and using the same root as Zed is what lets lspmux share one vtsls instance.
 
 Requirements: rust-analyzer is taken from Zed's download
 (`~/Library/Application Support/Zed/languages/rust-analyzer/rust-analyzer-*`, newest first)
@@ -89,15 +92,25 @@ language server with Zed instead of spawning a private one:
 
 - **Rust** — routed through **lspmux** (formerly `ra-multiplex`), a proxy that lets
   several LSP clients share one rust-analyzer instance per workspace.
+- **JavaScript / TypeScript** — routed through **lspmux** too: the `zed-vtsls` wrapper
+  (`dotfiles/bin/zed-vtsls`, symlinked to `~/.local/bin/zed-vtsls`) resolves Zed's bundled
+  node + `…/languages/vtsls/…/bin/vtsls.js` dynamically, so Zed updates don't break the
+  `--server-path`. Zed's `lsp.vtsls.binary` uses the same lspmux client + wrapper string,
+  and its `lsp.vtsls.settings` carry the same TypeScript inlay-hint settings so a
+  Zed-created shared instance also returns hints. Shared readiness uses the same probe as
+  Rust (hover probes / diagnostics; `didOpen`+`didChange` workaround for lspmux's
+  suppressed duplicate opens).
 - **Go** — uses gopls' own daemon mode, `gopls -remote=auto` on both sides; one shared
   gopls daemon, and each client gets its own gopls session (documents and diagnostics
   behave normally). No third-party tool needed. If gopls lacks `-remote`, it falls back
   to a private gopls.
+- **Python** — always direct (see above; basedpyright does not survive lspmux's
+  handshake).
 
-If the env var is unset, or lspmux is missing / its server is not running (Rust) or gopls
-has no `-remote` (Go), the tool falls back to the direct server path above. The daemon
-socket key includes the full server command, so `direct`, `lspmux` and `gopls -remote`
-daemons never collide.
+If the env var is unset, or lspmux is missing / its server is not running (Rust/JS/TS) or
+gopls has no `-remote` (Go), the tool falls back to the direct server path above. The
+daemon socket key includes the full server command, so `direct`, `lspmux` and
+`gopls -remote` daemons never collide.
 
 Setup (already done on this machine):
 
@@ -114,12 +127,14 @@ Setup (already done on this machine):
   in the script also picks newest by mtime.
 - `explain-block` passes the *same* `--server-path` wrapper string to `lspmux client`.
   lspmux keys instances on `(workspace, env, server command)` — a mismatched string
-  spawns a second rust-analyzer.
+  spawns a second server. For vtsls the wrapper is `~/.local/bin/zed-vtsls` on both sides
+  (Zed `lsp.vtsls.binary` = lspmux `client --server-path ~/.local/bin/zed-vtsls`).
 
 lspmux behaviour to know: when another client (Zed) already has a file open, lspmux
-suppresses our `didOpen`; and rust-analyzer does not republish unchanged diagnostics. So in
-lspmux mode the daemon sends a full-text `didChange` after `didOpen` and treats a
-non-empty `inlayHint` answer as readiness; the `Diagnostics:` section is omitted when no
+suppresses our `didOpen`; and rust-analyzer does not republish unchanged diagnostics,
+while vtsls does not publish diagnostics for clean files at all. So in lspmux mode the
+daemon sends a full-text `didChange` after `didOpen` and treats a non-empty `inlayHint`
+answer or a hover answer as readiness; the `Diagnostics:` section is omitted when no
 diagnostics notification was seen (rather than claiming "none"). Measured: shared Rust
 call ~3.9 s total (3.3 s model), attach to Zed's instance, no new rust-analyzer process.
 

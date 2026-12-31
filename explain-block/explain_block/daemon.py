@@ -21,7 +21,7 @@ from .lsp_client import (
     _ready_failure_detail,
 )
 from .lsp_facts import _collect_facts, _hover_candidates, _initialize_lsp, build_fact_sheet
-from .servers import lsp_command, use_lspmux
+from .servers import lsp_command, uses_lspmux
 
 # -- warm daemon: keeps the language server alive across invocations -------------
 
@@ -124,9 +124,11 @@ def _daemon_handle(client, opened, lang, req):
         client.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
         entry = None
     lines = text.split("\n")
-    # lspmux-only behaviour (Rust): suppressed didOpen when another client has the file
-    # open, no republished diagnostics. gopls daemon sessions handle this normally.
-    shared = lang == "rust" and use_lspmux()
+    # lspmux-shared servers (Rust, JS/TS): lspmux suppresses our didOpen when another
+    # client (Zed) has the file open and diagnostics may not be republished; a full-text
+    # didChange after didOpen forces re-analysis. Go (gopls sessions) and Python (direct)
+    # handle this normally.
+    shared = uses_lspmux(lang)
     if entry is None:
         mark = len(client.notifications)
         client.notify(
@@ -174,7 +176,7 @@ def _daemon_handle(client, opened, lang, req):
             if not ready:
                 return {
                     "status": "unavailable",
-                    "reason": "daemon: shared rust-analyzer did not answer (lspmux)",
+                    "reason": "daemon: shared language server did not answer (lspmux)",
                 }
             diags = got_diags if got_diags is not None else "unknown"
             opened[uri] = (h, mark, diags)

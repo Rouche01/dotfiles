@@ -44,6 +44,28 @@
         "path": "/Users/richardemate/go/bin/gopls",
         "arguments": ["-remote=auto"]
       }
+    },
+    "vtsls": {
+      "binary": {
+        "path": "/Users/richardemate/.cargo/bin/lspmux",
+        "arguments": [
+          "client",
+          "--server-path",
+          "/Users/richardemate/.local/bin/zed-vtsls"
+        ]
+      },
+      "settings": {
+        "typescript": {
+          "inlayHints": {
+            "parameterNames": { "enabled": "all" },
+            "parameterTypes": { "enabled": true },
+            "variableTypes": { "enabled": true },
+            "functionLikeReturnTypes": { "enabled": true },
+            "propertyDeclarationTypes": { "enabled": true },
+            "enumMemberValues": { "enabled": true }
+          }
+        }
+      }
     }
   },
   "base_keymap": "Cursor",

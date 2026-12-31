@@ -53,13 +53,17 @@ def pick_workdir(file_path: Path, root: str | None, text_lang: str) -> str:
     ZED_WORKTREE_ROOT may be a monorepo folder with no manifest, where rust-analyzer fails
     with FetchWorkspaceError and never publishes diagnostics. Prefer ZED_WORKTREE_ROOT when
     it *is* a manifest root (it matches the workspaceFolders Zed sends, which is what lets
-    lspmux share one rust-analyzer with Zed); otherwise the nearest manifest above the file."""
-    markers = languages.get(text_lang).ROOT_MARKERS
+    lspmux share one rust-analyzer with Zed); otherwise the nearest manifest above the file.
+    Languages with WORKTREE_ROOT_OK (JavaScript/TypeScript: vtsls handles a monorepo root)
+    accept any existing worktree root so the lspmux workspace key matches Zed's."""
+    lang_mod = languages.get(text_lang)
+    markers = lang_mod.ROOT_MARKERS
+    worktree_ok = getattr(lang_mod, "WORKTREE_ROOT_OK", False)
 
     def has_marker(dir_path: Path) -> bool:
         return any((dir_path / m).is_file() for m in markers)
 
-    if root and Path(root).is_dir() and has_marker(Path(root)):
+    if root and Path(root).is_dir() and (has_marker(Path(root)) or worktree_ok):
         return str(Path(root))
     cur = file_path.parent
     for _ in range(40):

@@ -1,0 +1,29 @@
+#!/bin/sh
+# Exec vtsls from Zed's download using Zed's bundled node.
+# Resolved dynamically so lspmux's --server-path never changes when Zed updates.
+set -u
+find_node() {
+    for dir in "$HOME/Library/Application Support/Zed/node" "$HOME/.local/share/zed/node"; do
+        [ -d "$dir" ] || continue
+        # Not `for n in $(...)`: the path contains a space ("Application Support").
+        cand=$(ls -1dt "$dir"/*/bin/node 2>/dev/null | head -n 1)
+        if [ -n "$cand" ] && [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    if command -v node >/dev/null 2>&1; then
+        command -v node
+        return 0
+    fi
+    return 1
+}
+NODE=$(find_node) || { echo "zed-vtsls: no node found" >&2; exit 1; }
+for base in "$HOME/Library/Application Support/Zed" "$HOME/.local/share/zed"; do
+    entry="$base/languages/vtsls/node_modules/@vtsls/language-server/bin/vtsls.js"
+    if [ -f "$entry" ]; then
+        exec "$NODE" "$entry" --stdio
+    fi
+done
+echo "zed-vtsls: vtsls not found in Zed's language directory" >&2
+exit 1
