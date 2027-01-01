@@ -2,8 +2,8 @@
 name: council-pragmatist
 description: Read-only fresh-context council advisor for cost, sequencing, and opportunity cost
 tools: read, grep, find, ls
-model: openrouter/openai/gpt-6.1-terra-pro
-thinking: medium
+model: openrouter/deepseek/deepseek-v4.1-flash-1214
+thinking: low
 systemPromptMode: replace
 inheritProjectContext: true
 inheritSkills: false

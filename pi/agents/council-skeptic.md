@@ -2,8 +2,8 @@
 name: council-skeptic
 description: Read-only fresh-context council advisor for adversarial evidence checks and risk
 tools: read, grep, find, ls
-model: openrouter/google/gemini-3.8-flash
-thinking: medium
+model: openrouter/minimax/minimax-m3.1-flash
+thinking: low
 systemPromptMode: replace
 inheritProjectContext: true
 inheritSkills: false

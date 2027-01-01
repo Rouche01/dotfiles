@@ -2,8 +2,8 @@
 name: council-architect
 description: Read-only fresh-context council advisor for architecture and long-horizon structure
 tools: read, grep, find, ls
-model: openrouter/anthropic/claude-sonnet-5.6
-thinking: high
+model: openrouter/z-ai/glm-5.3-flash
+thinking: low
 systemPromptMode: replace
 inheritProjectContext: true
 inheritSkills: false
